@@ -1014,3 +1014,54 @@ inEachMode('a role that a sync adds nearer', () => {
     expect(toCard()).toEqual(before);
   });
 });
+
+// ---------------------------------------------------------------------------
+// 5. Names of Ansible and of code, where both are counted
+// ---------------------------------------------------------------------------
+
+describe('Ansible and code names that share a limit or a count', () => {
+  const task = (name: string): AnsibleFile => ansibleFile(`---\n- name: ${name}\n  ansible.builtin.command: "true"\n`, run(name));
+
+  it('a query of many Ansible names still finds the code it names', async () => {
+    const names = Array.from({ length: 15 }, (_, i) => `Prepare step ${i}`);
+    const files: Files = { ...SERVER, 'ansible.cfg': '[defaults]\n' };
+    names.forEach((name, i) => {
+      for (const dir of ['a', 'b', 'c']) files[`${dir}/step${i}.yml`] = task(name);
+    });
+    const { cg } = await index(files);
+    const query = `${names.join(' ')} loadUsers readRows`;
+    expect(namesIn(resolveNamedTokens(cg, query).named.values())).toEqual(expect.arrayContaining(['loadUsers', 'readRows', 'Prepare step 0']));
+  });
+
+  it('a role that is used does not hide an unused function of its name', async () => {
+    const code: Files = {
+      'app/setup.py': 'def common():\n    return 1\n\n\ndef used():\n    return 2\n',
+      'app/main.py': 'from setup import used\n\nused()\n',
+    };
+    const dead = async (files: Files): Promise<string[]> =>
+      buildDeadCodeReport((await index(files)).cg, { includeExported: true }).entries.filter((e) => e.node.filePath === 'app/setup.py').map((e) => e.node.name);
+    expect(await dead(code)).toContain('common');
+    expect(await dead({ ...code, ...FAR_ROLE })).toEqual(await dead(code));
+  });
+
+  it.each([2, 14])('%i functions of one name leave room for the Ansible node of that name', async (count) => {
+    const files: Files = {
+      'roles/web/tasks/main.yml': ansibleFile(
+        '---\n- name: restart_nginx\n  ansible.builtin.command: "true"\n',
+        role('web', roleEntryRef('web', 'tasks', 'main')), run('main', notifyRef('restart_nginx')), run('restart_nginx'),
+      ),
+    };
+    for (let i = 0; i < count; i++) files[`app/m${i}.js`] = 'function main() {}\n';
+    const { cg } = await index(files);
+    const flow = resolveNamedSymbolFlow(cg, '', { mode: 'directed', from: 'main', to: 'restart_nginx' });
+    expect(flow.chains[0]?.steps.map((s) => s.node.name)).toEqual(['main', 'restart_nginx']);
+  });
+
+  it('a role kept in a group of roles is named by its own folder', async () => {
+    const files: Files = {};
+    for (const at of ['web/nginx', 'web/apache', 'db/mysql', 'db/redis']) files[`roles/${at}/handlers/main.yml`] = task('restart service');
+    const { cg } = await index(files);
+    const found = [...resolveNamedTokens(cg, 'restart service in nginx').named.values()].map((n) => n.filePath);
+    expect(found).toEqual(['roles/web/nginx/handlers/main.yml']);
+  });
+});
