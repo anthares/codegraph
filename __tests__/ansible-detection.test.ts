@@ -883,3 +883,12 @@ describe('ansible detection that stops inside a word', () => {
     expect(detectedAt).toEqual([]);
   });
 });
+
+describe('roles kept in a folder of any name', () => {
+  it('are detected below the first level too', () => {
+    expect(detects({ 'infra/ansible-roles/nginx/tasks/main.yml': TASKS })).toBe(true);
+    expect(detects({ 'shared/nginx/meta/main.yml': ROLE_META })).toBe(true);
+    // The same places, held by another tool.
+    expect(detects({ 'ci/build/tasks/main.yml': '- name: compile\n  image: golang\n  script: make\n' })).toBe(false);
+  });
+});
