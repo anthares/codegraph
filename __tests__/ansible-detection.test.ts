@@ -1205,3 +1205,18 @@ describe('modules named by words of ordinary data', () => {
     expect(classify('deploy-steps.yml', content)).toBe('tasks');
   });
 });
+
+describe('a command that sets a variable', () => {
+  it.each(['command', 'shell', 'script', 'raw'])('is no certain evidence under "%s"', (module) => {
+    const content = `- name: build\n  ${module}: NODE_ENV=production npm run build\n  notify: ops\n`;
+    expect(classify('ci/steps.yml', content)).toBe('none');
+    expect(detects({ 'app/tasks/main.yml': content })).toBe(false);
+    expect(classify('roles/web/tasks/main.yml', content)).toBe('tasks');
+  });
+
+  it('is certain evidence with an option of the module', () => {
+    for (const option of ['chdir=/srv/app', 'creates=/srv/app/build', 'removes=/srv/app/old', 'executable=/bin/bash']) {
+      expect(classify('ci/steps.yml', `- name: build\n  shell: make ${option}\n  notify: ops\n`), option).toBe('tasks');
+    }
+  });
+});
