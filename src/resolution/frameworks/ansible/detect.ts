@@ -13,12 +13,16 @@ import { provesAnsible } from './classify';
 import { isMainFile, isYamlPath, placeOf } from './place';
 
 const MAX_FILES_READ = 150;
+/** Of these, kept for files at the root, and as many for telling paths: neither hides the other. */
+const RESERVED_READS = 50;
 const MAX_FOLDERS_PROBED = 100;
 /** Enough for a file's first play, after any licence header. */
 const MAX_TEXT_READ = 64 * 1024;
 
 export function isAnsibleProject(context: ResolutionContext): boolean {
   const files = new Shortlist(MAX_FILES_READ);
+  const rootFiles = new Shortlist(RESERVED_READS);
+  const tellingFiles = new Shortlist(RESERVED_READS);
   const folders = new Shortlist(MAX_FOLDERS_PROBED);
   const seenFolders = new Set<string>();
   let hasYaml = false;
@@ -32,7 +36,12 @@ export function isAnsibleProject(context: ResolutionContext): boolean {
     hasYaml = true;
     const holds = MAY_PROVE_NOTHING.test(file) ? placeOf(file).folder : null;
     if (holds === 'copied') continue;
-    if (holds !== 'vars') files.add(file, rankOf(file));
+    if (holds !== 'vars') {
+      const rank = rankOf(file);
+      files.add(file, rank);
+      if (!file.includes('/')) rootFiles.add(file, rank);
+      else if (TELLING_PATH.test(file)) tellingFiles.add(file, rank);
+    }
     // Its folder and those above it, up to one already seen.
     for (let end = file.lastIndexOf('/'); end > 0; end = file.lastIndexOf('/', end - 1)) {
       const folder = file.slice(0, end + 1);
@@ -43,9 +52,11 @@ export function isAnsibleProject(context: ResolutionContext): boolean {
   }
   if (!hasYaml) return false;
 
+  // A set: a reserved file is most often among the first of all as well.
+  const toRead = [...new Set([...rootFiles.best(), ...tellingFiles.best(), ...files.best()])].slice(0, MAX_FILES_READ);
   return context.fileExists('ansible.cfg')
     || folders.best().some((folder) => context.fileExists(`${folder}ansible.cfg`))
-    || files.best().some((file) => saysAnsible(file, context.readFile(file)));
+    || toRead.some((file) => saysAnsible(file, context.readFile(file)));
 }
 
 /** Copied content is not the project's, and a mapping of variables could be anyone's. */
@@ -62,7 +73,7 @@ function saysAnsible(file: string, content: string | null): boolean {
   // Up to the last whole line: half a key or a value reads as another.
   const text = cut ? content.slice(0, content.lastIndexOf('\n', MAX_TEXT_READ - 1) + 1) : content;
   // The Galaxy workflow server also has a `galaxy.yml`, without these.
-  if (COLLECTION_FILE.test(file)) return /^namespace[ \t]*:/m.test(text) && /^name[ \t]*:/m.test(text);
+  if (COLLECTION_FILE.test(file) && /^namespace[ \t]*:/m.test(text) && /^name[ \t]*:/m.test(text)) return true;
   const isRole = ROOT_ROLE_FILE.test(file) ? 'root' : NESTED_ROLE_FILE.test(file) ? 'nested' : null;
   return provesAnsible(file, text, cut, isRole);
 }

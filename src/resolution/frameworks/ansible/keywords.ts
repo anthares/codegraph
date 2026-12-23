@@ -151,6 +151,8 @@ export function withoutBuiltinPrefix(module: string): string {
 export type Evidence = 'none' | 'likely' | 'certain';
 
 export function evidenceOf(keys: readonly string[]): Evidence {
+  let knownModule = false;
+  let tellingKeyword = false;
   let evidence: Evidence = 'none';
   for (const key of keys) {
     if (CERTAIN_TASK_KEYWORDS.has(key) || key.startsWith('with_')) return 'certain';
@@ -160,9 +162,13 @@ export function evidenceOf(keys: readonly string[]): Evidence {
       // Another tool's property can be dotted alike; beside a task keyword it is a module.
       if (keys.some((other) => isTaskKeyword(other) && !isMergeKey(other))) return 'certain';
       evidence = 'likely';
-    } else if (KNOWN_MODULES.has(key) || TELLING_TASK_KEYWORDS.has(key) || key === 'block' || key === 'action') {
+    } else if (key === 'block' || key === 'action') {
       evidence = 'likely';
     }
+    knownModule ||= KNOWN_MODULES.has(key);
+    tellingKeyword ||= TELLING_TASK_KEYWORDS.has(key);
   }
-  return evidence;
+  // Either is a word another tool may use; it is not known to use both together.
+  if (knownModule && tellingKeyword) return 'certain';
+  return knownModule || tellingKeyword ? 'likely' : evidence;
 }

@@ -125,20 +125,23 @@ class ItemCount {
  * Ansible refuses a play with a key it does not know; other tools' lists of
  * hosts mostly have one. A key only a play has settles the rest. Without one,
  * hosts that are a list, or are beside a port, a user or the like, are another
- * tool's.
+ * tool's. So is any item with a key that could not be read.
  */
 function isPlay(entries: readonly Entry[], finished: boolean): boolean {
   let hosts: Entry | null = null;
+  let imported: Entry | null = null;
   let playOnly = false;
   let known = true;
   let servers = false;
   for (const entry of entries) {
-    if (withoutBuiltinPrefix(entry.key) === 'import_playbook') return entry.value === 'scalar';
+    if (entry.key === '') return false;
+    if (withoutBuiltinPrefix(entry.key) === 'import_playbook') imported = entry;
     if (entry.key === 'hosts') hosts = entry;
     playOnly ||= isPlayOnlyKeyword(entry.key);
     known &&= isPlayKeyword(entry.key);
     servers ||= isServerWord(entry.key);
   }
+  if (imported) return imported.value === 'scalar';
   return hosts !== null && known && (playOnly || (finished && hosts.value === 'scalar' && !servers));
 }
 

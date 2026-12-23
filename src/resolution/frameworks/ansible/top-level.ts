@@ -8,6 +8,7 @@
 import { withoutBuiltinPrefix } from './keywords';
 
 export interface Entry {
+  /** Empty for a key that is not read: none of Ansible's is written like it. */
   key: string;
   /** `empty` for no value, or none before the text ends. */
   value: 'scalar' | 'list' | 'mapping' | 'empty';
@@ -37,7 +38,7 @@ const KEY = /(?:"([^"\n]{0,200})"|'([^'\n]{0,200})'|([\w<][\w.<-]{0,200}))[ \t]{
 const FLOW_KEY = /(?:"([^"\n]{0,200})"[ \t]{0,20}:|'([^'\n]{0,200})'[ \t]{0,20}:|([\w<][\w.<-]{0,200})[ \t]{0,20}:(?=[\s,}]|$))/y;
 /** An anchor or a tag before a value or an item's first key, or alone on its line. */
 const PROPERTY = /[&!]\S{0,200}(?:[ \t]{1,20}|(?=[\r\n]|$))/y;
-const YAML_FILE = /["']?[^"'\n*]{1,300}?\.ya?ml(?=["'\s,}]|$)/y;
+const MAX_PATH = 1000;
 
 /** Column of an item whose first key is on a line to come. */
 const PENDING = -1;
@@ -55,19 +56,26 @@ export function readTopLevel(text: string, cut: boolean, reader: TopLevelReader)
   /** The item being read, null between items. */
   let item: Entry[] | null = null;
   let itemColumn = NO_KEYS;
+  let next = 0;
+  /** Goes past the value at `at`, on whatever lines it is; false when the text ends in it. */
+  const passValue = (at: number): boolean => {
+    const end = valueEnd(text, at);
+    if (end !== null) next = Math.max(next, lineAfter(text, end));
+    return end !== null;
+  };
   const endItem = (finished: boolean): boolean => {
     const ended = item;
     item = null;
     return ended !== null && reader.item(ended, finished);
   };
 
-  let next = 0;
   for (let start = text.charCodeAt(0) === 0xfeff ? 1 : 0; start < text.length; start = next) {
     next = lineAfter(text, start);
     let at = start;
     while (text[at] === ' ') at++;
     if (isLineEnd(text, at)) continue;
     const column = at - start;
+    let value = 0;
 
     if (column === 0 && isDocumentMarker(text, at)) {
       if (!started) continue;
@@ -100,21 +108,19 @@ export function readTopLevel(text: string, cut: boolean, reader: TopLevelReader)
       const first = skipProperty(text, at);
       if (isLineEnd(text, first)) {
         itemColumn = PENDING;
-      } else if (readEntry(text, first, item)) {
+      } else if ((value = readEntry(text, first, item)) > 0) {
         // An anchor on the first key's line does not move the keys under it.
         itemColumn = at - start;
       } else {
         itemColumn = NO_KEYS;
         if (text[first] === '{' && text[first + 1] !== '{') {
-          const flow = readFlowMapping(text, first);
-          if (flow.end === null) {
-            item = flow.entries;
+          const end = flowEnd(text, first, item);
+          if (end === null) {
             cut = true;
             break;
           }
-          item = null;
-          if (reader.item(flow.entries, true)) return { shape: 'list' };
-          next = lineAfter(text, flow.end);
+          if (endItem(true)) return { shape: 'list' };
+          next = lineAfter(text, end);
         } else if ('*{&!'.includes(text[first]!)) {
           item = null;
           if (reader.item(null, true)) return { shape: 'list' };
@@ -122,18 +128,25 @@ export function readTopLevel(text: string, cut: boolean, reader: TopLevelReader)
       }
     } else if (item) {
       if (itemColumn === PENDING) {
-        itemColumn = readEntry(text, at, item) ? column : NO_KEYS;
-        continue;
+        value = readEntry(text, at, item);
+        itemColumn = value > 0 ? column : NO_KEYS;
+      } else if (itemColumn !== NO_KEYS) {
+        const last: Entry = item[item.length - 1]!;
+        // A list may be written in the column of the key it is the value of.
+        const isListItem = isDash(text, at);
+        if (last.value === 'empty' && (column > itemColumn || (column === itemColumn && isListItem))) {
+          if (isListItem) last.value = 'list';
+          else if (readKey(KEY, text, at) !== null) last.value = 'mapping';
+          else last.value = valueAt(text, (value = at));
+        } else if (column === itemColumn && !isListItem) {
+          value = readEntry(text, at, item);
+          if (value === 0 && hasKey(text, at)) item.push(UNREAD);
+        }
       }
-      if (itemColumn === NO_KEYS) continue;
-      const last: Entry = item[item.length - 1]!;
-      // A list may be written in the column of the key it is the value of.
-      if (last.value === 'empty' && (column > itemColumn || (column === itemColumn && isDash(text, at)))) {
-        if (isDash(text, at)) last.value = 'list';
-        else last.value = readKey(KEY, text, at) !== null ? 'mapping' : valueAt(text, at);
-      } else if (column === itemColumn) {
-        readEntry(text, at, item);
-      }
+    }
+    if (value > 0 && !passValue(value)) {
+      cut = true;
+      break;
     }
   }
   if (keys) return { shape: 'mapping', keys };
@@ -141,22 +154,46 @@ export function readTopLevel(text: string, cut: boolean, reader: TopLevelReader)
   return { shape: started ? 'list' : 'other' };
 }
 
+const UNREAD: Entry = { key: '', value: 'scalar', includesYaml: false };
+
 /**
  * Adds the key at `at`, with the kind of its value.
- * Returns the offset after its colon, or 0 when there is no key.
+ * Returns the offset of the value, or 0 when there is no key.
  */
 function readEntry(text: string, at: number, into: Entry[], pattern = KEY): number {
   const key = readKey(pattern, text, at);
   if (key === null) return 0;
   const colonEnd = pattern.lastIndex;
   const valueStart = skipProperty(text, pattern === FLOW_KEY ? skipSpace(text, colonEnd) : skipBlanks(text, colonEnd));
-  let includesYaml = false;
-  if (withoutBuiltinPrefix(key) === 'include') {
-    YAML_FILE.lastIndex = valueStart;
-    includesYaml = YAML_FILE.test(text);
-  }
+  const includesYaml = withoutBuiltinPrefix(key) === 'include' && isYamlFile(text, valueStart, pattern === FLOW_KEY);
   into.push({ key, value: valueAt(text, valueStart), includesYaml });
-  return colonEnd;
+  return valueStart;
+}
+
+/** Whether the value at `at` is a path to a YAML file, alone or before `key=value` arguments. */
+function isYamlFile(text: string, at: number, inFlow: boolean): boolean {
+  let value = text.slice(at, at + MAX_PATH);
+  if (value[0] === '"' || value[0] === "'") {
+    const close = closingQuote(value, 0);
+    if (close < 0) return false;
+    value = value.slice(1, close);
+  } else {
+    value = value.split(inFlow ? /\s#|[\n,}\]]/ : /\s#|\n/, 1)[0]!;
+  }
+  // The names and spaces inside a template are no part of the path.
+  return /^[^\s*]*\.ya?ml(?:\s|$)/.test(value.replace(/\{\{[^{}]*\}\}/g, ''));
+}
+
+/**
+ * Whether the line at `at` has a key of any spelling. The end of a value begun
+ * deeper, a bracket or the rest of a quoted text, can be in this column too.
+ */
+function hasKey(text: string, at: number): boolean {
+  if (text[at] === '}' || text[at] === ']') return false;
+  for (let i = at; i < text.length && text[i] !== '\n'; i++) {
+    if (text[i] === ':' && isBreak(text, i + 1)) return true;
+  }
+  return false;
 }
 
 function valueAt(text: string, at: number): Entry['value'] {
@@ -165,48 +202,61 @@ function valueAt(text: string, at: number): Entry['value'] {
   return text[at] === '{' && text[at + 1] !== '{' ? 'mapping' : 'scalar';
 }
 
+/** Where the value at `at` ends if it is quoted or in brackets, else `at`; null when the text ends first. */
+function valueEnd(text: string, at: number): number | null {
+  const char = text[at];
+  if (char === '"' || char === "'") {
+    const close = closingQuote(text, at);
+    return close < 0 ? null : close + 1;
+  }
+  const isFlow = char === '[' || (char === '{' && text[at + 1] !== '{');
+  return isFlow ? flowEnd(text, at, null) : at;
+}
+
 /**
- * The keys of the `{ … }` at `open`, over as many lines as it takes, and where
- * it ends: null when the text ends first.
+ * Where the `{ … }` or `[ … ]` at `open` ends, over as many lines as it takes:
+ * null when the text ends first. The keys of a `{ … }` are added to `entries`.
  */
-function readFlowMapping(text: string, open: number): { entries: Entry[]; end: number | null } {
-  const entries: Entry[] = [];
+function flowEnd(text: string, open: number, entries: Entry[] | null): number | null {
   let depth = 0;
   // Whether a value or key may start here. Elsewhere a quote is a character.
   let tokenStart = false;
   let keyStart = false;
-  let colonEnd = 0;
+  let value = 0;
   for (let i = open; i < text.length; i++) {
     const char = text[i]!;
     if (char === '{' || char === '[') {
+      if (keyStart) entries!.push(UNREAD);
       depth++;
       tokenStart = true;
-      keyStart = depth === 1;
+      keyStart = entries !== null && depth === 1;
     } else if (char === '}' || char === ']') {
-      if (--depth === 0) return { entries, end: i + 1 };
-      tokenStart = false;
+      if (--depth === 0) return i + 1;
+      tokenStart = keyStart = false;
     } else if (char === ',') {
       tokenStart = true;
-      keyStart = depth === 1;
+      keyStart = entries !== null && depth === 1;
     } else if (char === ' ' || char === '\t' || char === '\r' || char === '\n') {
       continue;
     } else if (char === '#' && /\s/.test(text[i - 1]!)) {
       i = lineAfter(text, i) - 1;
-    } else if (keyStart && (colonEnd = readEntry(text, i, entries, FLOW_KEY)) > 0) {
-      i = colonEnd - 1;
+    } else if (keyStart && (value = readEntry(text, i, entries!, FLOW_KEY)) > 0) {
+      i = value - 1;
       keyStart = false;
       tokenStart = true;
     } else if (tokenStart && (char === '"' || char === "'")) {
+      if (keyStart) entries!.push(UNREAD);
       const close = closingQuote(text, i);
       if (close < 0) break;
       i = close;
       tokenStart = keyStart = false;
     } else {
+      if (keyStart) entries!.push(UNREAD);
       tokenStart = char === ':' && /[\s"'[{]/.test(text[i + 1] ?? ' ');
       keyStart = false;
     }
   }
-  return { entries, end: null };
+  return null;
 }
 
 function closingQuote(text: string, open: number): number {
