@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { CodeGraph } from '../src';
 import { getFrameworkResolver } from '../src/resolution/frameworks';
 import { ansibleResolver } from '../src/resolution/frameworks/ansible';
-import { classify } from '../src/resolution/frameworks/ansible/classify';
+import { classify, readAnsibleFile } from '../src/resolution/frameworks/ansible/classify';
 import {
   ANSIBLE_REF_PREFIX,
   includeRef,
@@ -935,13 +935,16 @@ describe('ansible items with a key no Ansible key looks like', () => {
       expect(classify('servers.yml', text), text).toBe('none');
       expect(detects({ 'site.yml': text }), text).toBe(false);
     }
-    expect(classify('roles/web/tasks/main.yml', `- name: Look\n  command: uptime\n  ${key}: x\n`)).toBe('none');
+    // `@` starts no YAML key: reading stops there, and a role's task cut short counts by what was read.
+    const inRole = key === '@type' ? 'tasks' : 'none';
+    expect(classify('roles/web/tasks/main.yml', `- name: Look\n  command: uptime\n  ${key}: x\n`)).toBe(inRole);
   });
 
   // The same words where they are no key of the item.
   readsAs([
     ['playbook', 'site.yml', '- name: eu\n  # tls/secret: x\n  hosts: web\n'],
-    ['playbook', 'site.yml', '- name: eu\n    tls/secret: x\n  hosts: web\n'],
+    // No YAML, so Ansible refuses the file.
+    ['none', 'site.yml', '- name: eu\n    tls/secret: x\n  hosts: web\n'],
     ['playbook', 'site.yml', '- name: "eu\n  tls/secret: x"\n  hosts: web\n'],
     ['playbook', 'site.yml', '- hosts: web\n  vars:\n    tls/secret: x\n'],
     ['playbook', 'site.yml', '- { hosts: web, vars: { tls/secret: x } }\n'],
@@ -1092,5 +1095,128 @@ describe('values inside an item that go on in its own column', () => {
 
   it('an open quote takes the items after it, as it does for Ansible', () => {
     expect(classify('roles/web/tasks/main.yml', `- name: "open\n  command: a\n${TASKS.slice(4)}`)).toBe('none');
+  });
+});
+
+describe('what the review of the last fixes found', () => {
+  it.each<[string, string]>([
+    ['users', '- name: bob\n  user: bob\n  sudo: true\n'],
+    ['alerts', '- service: web\n  notify: ops\n'],
+    ['groups', '- group: admins\n  loop: false\n'],
+  ])('a list of %s is no tasks file where no folder says so', (what, content) => {
+    expect(classify(`data/${what}.yml`, content)).toBe('none');
+    expect(detects({ [`app/tasks/main.yml`]: content })).toBe(false);
+    // In a role the same words are a module and a keyword.
+    expect(classify('roles/web/tasks/main.yml', content)).toBe('tasks');
+  });
+
+  it('an anchor that touches a comma does not take it', () => {
+    expect(classify('site.yml', '- {name: &x, hosts: all, roles: [web]}\n')).toBe('playbook');
+    expect(classify('site.yml', '- {name: &x, tls/secret: x, hosts: all}\n')).toBe('none');
+  });
+
+  // libyaml, which Ansible uses when it is there, reads this; PyYAML's own parser does not.
+  it('nor does a tag that touches a comma', () => {
+    expect(classify('site.yml', '- {name: !x, hosts: all, roles: [web]}\n')).toBe('playbook');
+  });
+
+  it('files at the root and under ansible folders leave reads for the others', () => {
+    const files: Record<string, string> = { 'deploy/site.yml': PLAY };
+    for (let i = 0; i < 300; i++) files[`note${i}.yml`] = PLAIN;
+    for (let i = 0; i < 300; i++) files[`docs/ansible/note${i}.yml`] = PLAIN;
+    expect(detects(files)).toBe(true);
+  });
+
+  it.each<[string, string]>([
+    ['a nested bracket whose entries are in the column of the item', '- hosts: all\n  vars:\n    a: {\n  b: 1\n  }\n  tasks: []\n'],
+    ['a nested quoted text, with a comment after it', '- hosts: all\n  vars:\n    a: "x\n  more words" # note: y\n  tasks: []\n'],
+    ['a nested quoted text that looks like a key', '- hosts: all\n  vars:\n    a: "x\n  tls/secret: y"\n  tasks: []\n'],
+  ])('is still a play: %s', (_what, content) => {
+    expect(classify('site.yml', content)).toBe('playbook');
+  });
+});
+
+describe('a file read through the YAML scanner', () => {
+  readsAs([
+    ['playbook', 'site.yml', '[{hosts: all, roles: [web]}]\n'],
+    ['vars', 'group_vars/all.yml', '{app_port: 80}\n'],
+    ['vars', 'group_vars/all.yml', '{}\n'],
+    // What stands before a line that cannot be read counts, if it says enough alone.
+    ['playbook', 'site.yml', '- hosts: all\n  roles: [web]\n- ] x\n'],
+    ['none', 'site.yml', '- hosts: all\n- ] x\n'],
+    ['none', 'site.yml', '- {{ x }}\n- hosts: all\n  roles: [web]\n'],
+    ['none', 'templates.yml', '{{- if .Values.x }}\n---\n- hosts: all\n  roles: [web]\n'],
+    ['none', 'all.yml', '- import_playbook: web.yml\n  foo-bar: x\n'],
+  ]);
+
+  it('is given to extraction with its tree', () => {
+    const file = readAnsibleFile('site.yml', PLAY);
+    expect(file).toMatchObject({ path: 'site.yml', content: PLAY, kind: 'playbook' });
+    expect(file?.scan.documents).toHaveLength(1);
+    expect(readAnsibleFile('site.yml', PLAIN)).toBeNull();
+  });
+});
+
+describe('a file that is read in part', () => {
+  const BAD = '  ] x\n';
+
+  readsAs([
+    // The next marker ends a document, whether or not anything after it can be read.
+    ['playbook', 'site.yml', `- hosts: all\n  become: true\n---\n${BAD}`],
+    ['playbook', 'site.yml', '- hosts: all\n  become: true\n---\n'],
+    ['tasks', 'roles/web/tasks/main.yml', `- name: Look\n  command: uptime\n---\n${BAD}`],
+    // In a role, what was read of its one task is enough.
+    ['tasks', 'roles/web/tasks/main.yml', '- name: Set\n  set_fact:\n    ? a\n    : b\n'],
+    ['handlers', 'roles/web/handlers/main.yml', `- name: Restart\n  service:\n${BAD}`],
+    ['none', 'roles/web/tasks/main.yml', `- name: Look\n${BAD}`],
+    // A template between its two keys hides no Kubernetes manifest.
+    ['none', 'charts/defaults/deploy.yaml', 'apiVersion: apps/v1\n{{- if .Values.x }}\nkind: Deployment\n{{- end }}\n'],
+    ['none', 'charts/defaults/deploy.yaml', 'kind: Deployment\n{{- if .Values.x }}\napiVersion: apps/v1\n{{- end }}\n'],
+    ['vars', 'group_vars/all.yml', 'kind: small\napp_port: 80\n'],
+    ['vars', 'group_vars/all.yml', `app_port: 80\n${BAD}`],
+    ['none', 'group_vars/all.yml', 'kind: small\n] x\n'],
+    ['playbook', 'site.yml', `- hosts: all\n...\n${BAD}`],
+    ['playbook', 'site.yml', `- hosts: all\r\n---\r\n${BAD}`],
+    // Includes alone make a playbook only when they are all there is.
+    ['none', 'ci/matrix.yml', `- include: common.yml\n- image: golang\n${BAD}`],
+    ['none', 'ci/matrix.yml', `- include: common.yml\n${BAD}`],
+  ]);
+
+  // Known limits: Ansible reads these.
+  it('is missed when a play says too little before a form the scanner refuses', () => {
+    expect(classify('site.yml', '- hosts: all\n  environment:\n    ? A\n    : b\n  tasks: []\n')).toBe('none');
+  });
+
+  it('is missed by detection when its only play is in braces and longer than what is read', () => {
+    const tasks = Array.from({ length: 3000 }, (_, i) => `{"name": "Task ${i}", "command": "true"}`).join(',\n');
+    const content = `- {"hosts": "all", "tasks": [\n${tasks}\n]}\n`;
+    expect(content.length).toBeGreaterThan(64 * 1024);
+    expect(detects({ 'site.yml': content })).toBe(false);
+    expect(classify('site.yml', content)).toBe('playbook');
+  });
+});
+
+describe('modules named by words of ordinary data', () => {
+  it.each<[string, string]>([
+    ['a mapping of arguments', '- name: Enable site\n  file:\n    src: a\n    state: link\n  notify: restart nginx\n'],
+    ['arguments on one line', '- name: Restart\n  service: name=nginx state=restarted\n  notify: reload\n'],
+  ])('are certain evidence with %s', (_what, content) => {
+    expect(detects({ 'nginx/tasks/main.yml': content })).toBe(true);
+    expect(classify('deploy-steps.yml', content)).toBe('tasks');
+  });
+});
+
+describe('a command that sets a variable', () => {
+  it.each(['command', 'shell', 'script', 'raw'])('is no certain evidence under "%s"', (module) => {
+    const content = `- name: build\n  ${module}: NODE_ENV=production npm run build\n  notify: ops\n`;
+    expect(classify('ci/steps.yml', content)).toBe('none');
+    expect(detects({ 'app/tasks/main.yml': content })).toBe(false);
+    expect(classify('roles/web/tasks/main.yml', content)).toBe('tasks');
+  });
+
+  it('is certain evidence with an option of the module', () => {
+    for (const option of ['chdir=/srv/app', 'creates=/srv/app/build', 'removes=/srv/app/old', 'executable=/bin/bash']) {
+      expect(classify('ci/steps.yml', `- name: build\n  shell: make ${option}\n  notify: ops\n`), option).toBe('tasks');
+    }
   });
 });

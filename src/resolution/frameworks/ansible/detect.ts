@@ -13,16 +13,14 @@ import { provesAnsible } from './classify';
 import { isMainFile, isYamlPath, placeOf } from './place';
 
 const MAX_FILES_READ = 150;
-/** Of these, kept for files at the root, and as many for telling paths: neither hides the other. */
-const RESERVED_READS = 50;
 const MAX_FOLDERS_PROBED = 100;
 /** Enough for a file's first play, after any licence header. */
 const MAX_TEXT_READ = 64 * 1024;
 
 export function isAnsibleProject(context: ResolutionContext): boolean {
-  const files = new Shortlist(MAX_FILES_READ);
-  const rootFiles = new Shortlist(RESERVED_READS);
-  const tellingFiles = new Shortlist(RESERVED_READS);
+  const atRoot = new Shortlist(MAX_FILES_READ);
+  const telling = new Shortlist(MAX_FILES_READ);
+  const others = new Shortlist(MAX_FILES_READ);
   const folders = new Shortlist(MAX_FOLDERS_PROBED);
   const seenFolders = new Set<string>();
   let hasYaml = false;
@@ -37,10 +35,8 @@ export function isAnsibleProject(context: ResolutionContext): boolean {
     const holds = MAY_PROVE_NOTHING.test(file) ? placeOf(file).folder : null;
     if (holds === 'copied') continue;
     if (holds !== 'vars') {
-      const rank = rankOf(file);
-      files.add(file, rank);
-      if (!file.includes('/')) rootFiles.add(file, rank);
-      else if (TELLING_PATH.test(file)) tellingFiles.add(file, rank);
+      const group = !file.includes('/') ? atRoot : TELLING_PATH.test(file) ? telling : others;
+      group.add(file, rankOf(file));
     }
     // Its folder and those above it, up to one already seen.
     for (let end = file.lastIndexOf('/'); end > 0; end = file.lastIndexOf('/', end - 1)) {
@@ -52,8 +48,11 @@ export function isAnsibleProject(context: ResolutionContext): boolean {
   }
   if (!hasYaml) return false;
 
-  // A set: a reserved file is most often among the first of all as well.
-  const toRead = [...new Set([...rootFiles.best(), ...tellingFiles.best(), ...files.best()])].slice(0, MAX_FILES_READ);
+  // An equal share for each group, so that none hides another; what one leaves goes to the rest.
+  const groups = [atRoot, telling, others].map((group) => group.best());
+  const share = MAX_FILES_READ / groups.length;
+  const toRead = [...groups.flatMap((group) => group.slice(0, share)), ...groups.flatMap((group) => group.slice(share))]
+    .slice(0, MAX_FILES_READ);
   return context.fileExists('ansible.cfg')
     || folders.best().some((folder) => context.fileExists(`${folder}ansible.cfg`))
     || toRead.some((file) => saysAnsible(file, context.readFile(file)));
