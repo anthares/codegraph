@@ -401,3 +401,245 @@ describe('ansible in a real index', () => {
     expect(cg.getDetectedFrameworks()).toEqual(expect.arrayContaining(['drupal', 'spring']));
   });
 });
+
+// Each group below is one way a file or a project was misread, with the
+// neighbours that were read well and must stay so.
+
+type Reading = [kind: string, file: string, content: string];
+
+function readsAs(rows: Reading[]): void {
+  it.each(rows)('reads as %s: %s: %j', (kind, file, content) => {
+    expect(classify(file, content)).toBe(kind);
+  });
+}
+
+describe('ansible items written on one line', () => {
+  readsAs([
+    ['tasks', 'roles/web/tasks/main.yml', '- { include_tasks: x.yml, tags: [x] }\n'],
+    ['handlers', 'roles/web/handlers/main.yml', '- { name: restart web, service: { name: web, state: restarted } }\n'],
+    ['playbook', 'site.yml', '- { hosts: all, roles: [web] }\n'],
+    ['playbook', 'site.yml', '- { name: "Web, first", hosts: all, roles: [web] }\n'],
+    // Another tool's.
+    ['none', 'services.yml', '- { name: web, image: example/web, port: 80 }\n'],
+    ['none', 'tasks/services.yml', '- { name: web, image: example/web, replicas: 2 }\n'],
+    ['none', 'tls.yml', '- { hosts: [www.example.com], secretName: web-tls }\n'],
+    ['none', 'services.yml', '- { name: web, image: example/web, config: { hosts: all, tasks: [] } }\n'],
+  ]);
+
+  it('finds a project by a play on one line', () => {
+    expect(detects({ 'site.yml': '- { hosts: all, roles: [web] }\n' })).toBe(true);
+  });
+
+  it('does not find one by another tool\'s list', () => {
+    expect(detects({ 'site.yml': '- { hosts: [www.example.com], secretName: web-tls }\n' })).toBe(false);
+  });
+});
+
+describe('ansible tasks outside a role, with short module names', () => {
+  const MODULES = [
+    'authorized_key', 'ufw', 'firewalld', 'mysql_db', 'docker_container', 'npm', 'zypper', 'pacman', 'selinux', 'timezone',
+  ];
+  it.each(MODULES)('knows the module %s', (module) => {
+    const text = `- name: Do it\n  ${module}:\n    name: example\n`;
+    expect(classify('tasks/setup.yml', text)).toBe('tasks');
+    expect(classify('handlers/setup.yml', text)).toBe('handlers');
+  });
+
+  // A module of the project's own says nothing by its name. These words do:
+  // no other tool's list of steps is known to use them.
+  it.each([
+    'loop: [a, b]',
+    'loop_control: { label: x }',
+    'until: result is success',
+    'no_log: true',
+    'run_once: true',
+    'register: result',
+    'notify: restart web',
+    'changed_when: false',
+    'delegate_to: localhost',
+    'with_items: [a, b]',
+  ])('knows a task by "%s"', (keyword) => {
+    const text = `- name: Do it\n  house_module:\n    size: 1\n  ${keyword}\n`;
+    expect(classify('tasks/setup.yml', text)).toBe('tasks');
+    expect(classify('handlers/setup.yml', text)).toBe('handlers');
+  });
+
+  // Words that tasks share with CI steps prove nothing, alone or together.
+  const CI_STEPS: Array<[string, string]> = [
+    ['an image', '- name: Unit tests\n  image: golang\n'],
+    ['an image and when', '- name: Unit tests\n  image: golang\n  when: always\n'],
+    ['an image and retries', '- name: Unit tests\n  image: golang\n  retries: 2\n'],
+    ['an image and every shared word', '- name: Unit tests\n  image: golang\n  when: always\n  retries: 2\n  timeout: 30\n  tags: [ci]\n  environment:\n    CI: "1"\n'],
+    ['an image and a script', '- name: Unit tests\n  image: golang\n  script:\n    - make test\n  when: always\n  retries: 2\n'],
+  ];
+  it.each(CI_STEPS)('does not take CI steps for tasks: %s', (_what, text) => {
+    expect(classify('tasks/test.yml', text)).toBe('none');
+    expect(classify('handlers/test.yml', text)).toBe('none');
+    expect(detects({ 'tasks/main.yml': text })).toBe(false);
+  });
+
+  it.each([
+    ['a module', '- name: Allow the key\n  authorized_key:\n    user: web\n    key: example\n'],
+    ['a task keyword', '- name: Do it\n  house_module:\n    size: 1\n  loop: [a, b]\n'],
+  ])('finds a role at the root by %s alone', (_what, text) => {
+    expect(detects({ 'tasks/main.yml': text })).toBe(true);
+  });
+});
+
+describe('ansible detection in a file too long to read whole', () => {
+  // Detection may stop reading anywhere: sliding the list by one character at
+  // a time puts that point at every place in an item.
+  it.each([
+    '- hosts: [a.example.com]\n  secretName: x\n',
+    '- hosts: a.example.com\n  secretName: x\n',
+  ])('does not take the item it stops in for a play: %j', (item) => {
+    const list = item.repeat(Math.ceil(1_000_000 / item.length));
+    const detectedAt: number[] = [];
+    for (let shift = 0; shift < item.length; shift++) {
+      if (detects({ 'site.yml': `#${'x'.repeat(shift)}\n${list}` })) detectedAt.push(shift);
+    }
+    expect(detectedAt).toEqual([]);
+  });
+
+  it.each([
+    ['one endless play', '- hosts: all\n  tasks:\n', '    - ansible.builtin.debug:\n        msg: hello\n'],
+    ['a named play', '- name: Web\n  hosts: [web, db]\n  become: true\n  tasks:\n', '    - ansible.builtin.debug:\n        msg: hello\n'],
+    ['many plays', '- hosts: all\n  roles: [web]\n', '- hosts: db\n  roles: [db]\n'],
+  ])('finds %s at the start of it', (_what, start, rest) => {
+    expect(detects({ 'site.yml': start + rest.repeat(30_000) })).toBe(true);
+  });
+});
+
+describe('ansible role folders inside one another', () => {
+  readsAs([
+    // The first folder of the role decides.
+    ['tasks', 'roles/web/tasks/templates/install.yml', TASKS],
+    ['tasks', 'roles/web/tasks/files/install.yml', TASKS],
+    ['tasks', 'roles/web/tasks/vars/main.yml', TASKS],
+    ['tasks', 'roles/web/tasks/defaults/main.yml', TASKS],
+    ['handlers', 'roles/web/handlers/templates/main.yml', TASKS],
+    // A role named `templates`, in a group of roles.
+    ['tasks', 'roles/common/templates/tasks/main.yml', TASKS],
+    // What a role copies to its hosts.
+    ['none', 'roles/web/files/site.yml', PLAY],
+    ['none', 'roles/web/files/install.yml', TASKS],
+    ['none', 'roles/web/templates/site.yml', PLAY],
+  ]);
+});
+
+describe('ansible detection among many files', () => {
+  const services = Object.fromEntries(
+    Array.from({ length: 200 }, (_, i) => [`services/s${i}/deploy.yml`, PLAIN]),
+  );
+
+  it.each<[string, ProjectFiles]>([
+    ['a playbook in a folder named ansible', { 'infra/ansible/playbooks/web.yml': PLAY }],
+    ['an ansible.cfg in a folder named ansible', { 'infra/ansible/ansible.cfg': '[defaults]\n', 'infra/ansible/notes.yml': PLAIN }],
+    ['a playbook at the root', { 'site.yml': PLAY }],
+  ])('finds %s behind 200 deploy.yml files', (_what, files) => {
+    expect(detects({ ...services, ...files })).toBe(true);
+    expect(detects({ ...files, ...services })).toBe(true);
+  });
+
+  /** The same project with its files listed in several orders, the same ones on every run. */
+  function shuffles(files: ProjectFiles): ProjectFiles[] {
+    const entries = Object.entries(files);
+    const orders = [entries, [...entries].reverse()];
+    let seed = 1;
+    for (let n = 0; n < 6; n++) {
+      const order = [...entries];
+      for (let i = order.length - 1; i > 0; i--) {
+        seed = (seed * 48271) % 2147483647;
+        const j = seed % (i + 1);
+        [order[i], order[j]] = [order[j]!, order[i]!];
+      }
+      orders.push(order);
+    }
+    return orders.map((order) => Object.fromEntries(order));
+  }
+
+  const manyFolders = Object.fromEntries(
+    Array.from({ length: 1_000 }, (_, i) => [`config/group${i}/item.yml`, PLAIN]),
+  );
+  it.each<[string, ProjectFiles]>([
+    ['no play', manyFolders],
+    ['one play', { ...manyFolders, 'config/group500/item.yml': PLAY }],
+    ['one ansible.cfg', { ...manyFolders, 'config/group500/ansible.cfg': '[defaults]\n' }],
+  ])('answers alike, from the same files, in whatever order they are listed: %s', (_what, files) => {
+    const outcomes = shuffles(files).map((shuffled) => {
+      const read = new Set<string>();
+      const detected = ansibleResolver.detect(detectionContext(shuffled, (f) => read.add(f)));
+      return JSON.stringify({ detected, read: [...read].sort() });
+    });
+    expect(new Set(outcomes).size).toBe(1);
+  });
+});
+
+describe('ansible plays and other lists of hosts', () => {
+  const clusters = [
+    '- name: eu\n  hosts: [a.example.com]\n  port: 9200\n  timeout: 30\n',
+    '- name: eu\n  hosts:\n    - a.example.com\n    - b.example.com\n  port: 9200\n  timeout: 30\n',
+  ];
+  readsAs([
+    ...clusters.map((text): Reading => ['none', 'clusters.yml', text]),
+    ['playbook', 'site.yml', '- hosts: [web, db]\n  roles: [web]\n'],
+    ['playbook', 'site.yml', '- hosts:\n    - web\n    - db\n  tasks: []\n'],
+    ['playbook', 'site.yml', '- name: Facts\n  hosts: [web, db]\n  gather_facts: true\n'],
+    ['playbook', 'site.yml', '- hosts: all\n'],
+  ]);
+
+  it.each(clusters)('does not find a project by %j', (text) => {
+    expect(detects({ 'site.yml': text })).toBe(false);
+  });
+});
+
+describe('ansible playbooks made of includes', () => {
+  const INCLUDES = '- include: web.yml\n- include: db/main.yaml\n';
+  readsAs([
+    ['playbook', 'site.yml', INCLUDES],
+    ['playbook', 'playbooks/all.yaml', '---\n- include: "web.yml"\n'],
+    ['tasks', 'tasks/all.yml', INCLUDES],
+    ['tasks', 'roles/web/tasks/main.yml', INCLUDES],
+    ['handlers', 'handlers/all.yml', INCLUDES],
+    ['handlers', 'roles/web/handlers/main.yml', INCLUDES],
+    ['none', 'matrix.yml', '- include: ubuntu-latest\n- include: windows-latest\n'],
+    ['none', 'sources.yml', '- include: src/**\n'],
+    // One path among other things is not a list of playbooks.
+    ['none', 'pipeline.yml', '- include: web.yml\n- name: build\n  image: golang\n'],
+  ]);
+});
+
+describe('ansible module names with dots', () => {
+  readsAs([
+    ['none', 'hosts.yml', '- 10.0.0.1: web1\n- 10.0.0.2: web2\n'],
+    ['none', 'tasks/hosts.yml', '- 10.0.0.1: web1\n- 10.0.0.2: web2\n'],
+    ['none', 'properties.yml', '- spring.datasource.url: x\n'],
+    ['tasks', 'deploy-steps.yml', '- name: Deploy\n  acme.web.deploy:\n    version: 1\n'],
+    ['tasks', 'deploy-steps.yml', '- acme.web.deploy:\n    version: 1\n  register: result\n'],
+    ['tasks', 'deploy-steps.yml', '- name: Deploy\n  _acme.web2.deploy_it:\n    version: 1\n'],
+    ['tasks', 'tasks/deploy.yml', '- acme.web.deploy:\n    version: 1\n'],
+  ]);
+});
+
+describe('ansible files that are copied to hosts', () => {
+  const COPIED: Array<[string, string]> = [
+    ['files/bootstrap/site.yml', PLAY],
+    ['files/app/vars/settings.yml', VARS],
+    ['files/app/tasks/setup.yml', TASKS],
+    ['files/roles/web/tasks/main.yml', TASKS],
+    ['playbooks/files/site.yml', PLAY],
+    ['templates/site.yml', PLAY],
+    ['playbooks/templates/app/site.yml', PLAY],
+  ];
+  it.each(COPIED)('neither reads %s nor finds a project by it', (file, content) => {
+    expect(classify(file, content)).toBe('none');
+    expect(detects({ [file]: content })).toBe(false);
+  });
+
+  // Only a folder of that very name is one.
+  readsAs([
+    ['playbook', 'playbooks/files.yml', PLAY],
+    ['playbook', 'profiles/site.yml', PLAY],
+    ['tasks', 'my-templates/tasks/setup.yml', TASKS],
+  ]);
+});
