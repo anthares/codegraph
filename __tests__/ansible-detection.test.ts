@@ -1094,3 +1094,41 @@ describe('values inside an item that go on in its own column', () => {
     expect(classify('roles/web/tasks/main.yml', `- name: "open\n  command: a\n${TASKS.slice(4)}`)).toBe('none');
   });
 });
+
+describe('what the review of the last fixes found', () => {
+  it.each<[string, string]>([
+    ['users', '- name: bob\n  user: bob\n  sudo: true\n'],
+    ['alerts', '- service: web\n  notify: ops\n'],
+    ['groups', '- group: admins\n  loop: false\n'],
+  ])('a list of %s is no tasks file where no folder says so', (what, content) => {
+    expect(classify(`data/${what}.yml`, content)).toBe('none');
+    expect(detects({ [`app/tasks/main.yml`]: content })).toBe(false);
+    // In a role the same words are a module and a keyword.
+    expect(classify('roles/web/tasks/main.yml', content)).toBe('tasks');
+  });
+
+  it('an anchor that touches a comma does not take it', () => {
+    expect(classify('site.yml', '- {name: &x, hosts: all, roles: [web]}\n')).toBe('playbook');
+    expect(classify('site.yml', '- {name: &x, tls/secret: x, hosts: all}\n')).toBe('none');
+  });
+
+  it('a tag that touches one is refused, as Ansible refuses the file, and hides no play before it', () => {
+    expect(classify('site.yml', '- {name: !x, hosts: all, roles: [web]}\n')).toBe('none');
+    expect(classify('site.yml', '- hosts: web\n  roles: [web]\n- {hosts: all, vars: !!null}\n')).toBe('playbook');
+  });
+
+  it('files at the root and under ansible folders leave reads for the others', () => {
+    const files: Record<string, string> = { 'deploy/site.yml': PLAY };
+    for (let i = 0; i < 300; i++) files[`note${i}.yml`] = PLAIN;
+    for (let i = 0; i < 300; i++) files[`docs/ansible/note${i}.yml`] = PLAIN;
+    expect(detects(files)).toBe(true);
+  });
+
+  it.each<[string, string]>([
+    ['a nested bracket whose entries are in the column of the item', '- hosts: all\n  vars:\n    a: {\n  b: 1\n  }\n  tasks: []\n'],
+    ['a nested quoted text, with a comment after it', '- hosts: all\n  vars:\n    a: "x\n  more words" # note: y\n  tasks: []\n'],
+    ['a nested quoted text that looks like a key', '- hosts: all\n  vars:\n    a: "x\n  tls/secret: y"\n  tasks: []\n'],
+  ])('is still a play: %s', (_what, content) => {
+    expect(classify('site.yml', content)).toBe('playbook');
+  });
+});
