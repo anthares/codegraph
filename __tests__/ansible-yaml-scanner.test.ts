@@ -1029,6 +1029,16 @@ describe('text that broke the scanner once', () => {
     expect(scanYaml(content).comments).toEqual([{ line: 2, column: 4, endLine: 2, endColumn: 10 }]);
   });
 
+  it('refuses block text less indented than a blank line above it, as PyYAML does', () => {
+    const scan = scanYaml('a: |\n      \n  name: x\nb: 1');
+    expect(scan.unplacedLines[0]).toBeLessThanOrEqual(3);
+    expect(scan.unplacedLines).toEqual(expect.arrayContaining([3, 4]));
+    expect(JSON.stringify(scan.documents)).not.toContain('name: x');
+    const folded = '>-\n  \n #  two';
+    expect(readAll(folded)).toEqual(['']);
+    expect(scanYaml(folded).comments.map((range) => covered(folded, range))).toEqual(['#  two']);
+  });
+
   it('gives the anchor before a key to the key, and its column to the mapping', () => {
     const inItem = lines('- &x a: 1', '  b: 2');
     expect(read(inItem)).toEqual([{ a: '1', b: '2' }]);
