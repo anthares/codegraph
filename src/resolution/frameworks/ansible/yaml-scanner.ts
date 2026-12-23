@@ -94,53 +94,45 @@ export interface YamlSequence extends YamlValue {
 
 export type YamlNode = YamlScalar | YamlAlias | YamlMapping | YamlSequence;
 
+/**
+ * Reading stops at the first line that cannot be read, and starts again at the
+ * next document marker: a line that starts with `---` or `...`, with nothing or
+ * white space after it. Ansible refuses such a file whole, and a guess at what
+ * the lines below belong to could show a secret or link the wrong task.
+ */
 export interface YamlScan {
-  /** The top value of each document, in order. A document with no value is left out. */
+  /**
+   * The top value of each document, in order. A document with no value is left
+   * out. One with a line that cannot be read holds exactly what it would if the
+   * text ended just before that line, and nothing of the line itself.
+   */
   documents: YamlNode[];
   /**
-   * Each comment, from its `#` to the end of its line, in order. One after the
-   * header of a block scalar that has text is inside that scalar's range too.
-   * Nothing else overlaps: any other two of the keys, scalars, aliases and
-   * comments stand apart.
+   * Each comment, from its `#` to the end of its line, in order; none from an
+   * unplaced line. One after the header of a block scalar that has text is
+   * inside that scalar's range too. No other two of the keys, scalars, aliases
+   * and comments overlap.
    */
   comments: YamlRange[];
   /**
-   * The lines that could not be read, ascending, each once. Blank lines may be
-   * left out.
+   * In each document, the first line that cannot be read and every line after
+   * it, up to the next marker or the end. Ascending, each once; blank lines may
+   * be left out.
    *
    * Every letter and digit of the text is in the range of a key, a scalar, an
-   * alias or a comment, or belongs to a tag or an anchor, or is on one of
-   * these lines. So a caller that shows only ranges it chose, and nothing from
-   * these lines, shows nothing it did not mean to.
+   * alias or a comment, or belongs to a tag or an anchor, or is on one of these
+   * lines.
    *
-   * A line with a line break in it that is not `\n` or `\r\n` is always here,
-   * even when the break is in a quote or a comment: Ansible ends a line at a
-   * lone `\r`, at U+0085, U+2028 and U+2029, so it reads something else there.
-   *
-   * What is on such a line may or may not be in the tree as well; the line
-   * wins. A line that cannot be read closes no collection, wherever it is
-   * indented, so it costs only itself when the next one stands where a key or
-   * an item of an open one would. There are two exceptions.
-   *
-   * What a line opens goes with it. When it ends with a key's colon or with the
-   * header of a block scalar, a comment aside, the lines indented under it are
-   * here too, and so are the items beside such a key; they are never comments,
-   * nor given to the key before. A quote or bracket left open on it costs at
-   * least the lines indented under it, and at most every line up to the next
-   * document marker; so may one that closes on a later line with text after it.
-   * Of a line indented with a tab only the spaces before the tab count, and
-   * under a line that opens something, one with a tab is always deeper. No item
-   * is taken to stand beside a key that a tab indents.
-   *
-   * A line that starts with a dash where an item could stand, the first of a
-   * sequence included, is an item all the same. It ends the item before it and
-   * holds `null`, and every line indented under its dash is here: half a task
-   * could be taken for another one.
-   *
-   * YAML that Ansible files have no use for is reported here instead of being
-   * read: directives, and keys that are not scalars. So may be anything
-   * nested more than 64 levels deep; the tree is never deeper than 256, so it
-   * can be walked by recursion.
+   * - A quote or a bracket that cannot be read to its close, or has text after
+   *   it, is refused from the line that opens it (the outermost one, when they
+   *   nest); a block scalar with a bad header, from its header.
+   * - A lone `\r`, U+0085, U+2028 or U+2029 ends a line for Ansible and not
+   *   here, so a line holding one is refused, wherever it is. A plain or a
+   *   block scalar ends before such a line.
+   * - Directives, keys that are not scalars, and a marker's line with something
+   *   unreadable after the marker are refused. So may be anything nested more
+   *   than 64 levels deep; the tree is never deeper than 256, so it can be
+   *   walked by recursion.
    */
   unplacedLines: number[];
 }

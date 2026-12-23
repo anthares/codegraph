@@ -8,7 +8,9 @@
  * be reported and never throw. A letter that is neither in a range nor on a
  * reported line would be a way for a secret to be shown, so that is checked
  * over every sample, over each one cut short at every character, and over
- * samples with characters thrown in.
+ * samples with characters thrown in. So is the rule that keeps it simple:
+ * reading stops at the first line that cannot be read, up to the next document
+ * marker, and what stands above that line is read as if the text ended there.
  *
  * Every password here is a dummy.
  */
@@ -168,53 +170,52 @@ function brokenPromise(content: string, scan: YamlScan): string | null {
     rest += text[i]!.slice(end);
     if (/[\p{L}\p{N}]/u.test(rest.replace(/[!&]\S*/g, ''))) return `line ${i + 1} is neither read nor reported: ${rest.trim()}`;
   }
-  return misplacedUnderRefused(text, scan);
+  return notStopped(content, scan);
 }
 
 /** What PyYAML ends a line at, besides `\n` and `\r\n`. */
 const ODD_BREAK = /[\r\u0085\u2028\u2029]/;
 
-/**
- * Whether a line ends by opening something for the lines under it: a key's
- * colon, or the header of a block scalar. This looks at the text alone, and
- * where a hash might be in quotes it says no.
- */
-function opensLinesUnder(line: string): boolean {
-  const last = line.split(ODD_BREAK).filter((part) => part.trim()).pop() ?? '';
-  const written = last.replace(/(^|[ \t])#.*$/, '').trimEnd();
-  return /:$/.test(written) || /[:-][ \t]+([!&]\S*[ \t]+)*[|>]([+-][1-9]?|[1-9][+-]?)?$/.test(written);
-}
+/** A text cut before each document marker but one on its first line. */
+const byDocument = (content: string): string[] => content.split(/(?<=\n)(?=(?:---|\.\.\.)(?:[ \t\n]|\r\n|$))/);
+
+/** What was read, as one string, its lines moved down. */
+const written = ({ documents, comments }: Pick<YamlScan, 'documents' | 'comments'>, down = 0): string =>
+  JSON.stringify([documents, comments], (key, value) => (key === 'line' || key === 'endLine' ? value + down : value));
 
 /**
- * Two promises that can be checked without knowing how the text was read: a
- * line with an odd line break is reported, and so are the lines indented under
- * a reported line that opens something.
+ * Whether reading stopped where it must: each document reads as it does alone;
+ * from its first unplaced line on, every line that is not blank is unplaced;
+ * and the rest is what the text cut just before that line gives.
  */
-function misplacedUnderRefused(text: string[], scan: YamlScan): string | null {
+function notStopped(content: string, scan: YamlScan): string | null {
+  const whole = { documents: [] as YamlNode[], comments: [] as YamlRange[] };
   const unplaced = new Set(scan.unplacedLines);
-  // A line inside a value that was read opens nothing.
-  const inside = new Set<number>();
-  visit(scan, ({ kind, range, ...node }) => {
-    if (kind === 'scalar' || ('flow' in node && node.flow)) {
-      if (range.endLine > range.line) for (let line = range.line; line <= range.endLine; line++) inside.add(line);
+  const pieces = byDocument(content);
+  let above = 0;
+  for (const piece of pieces) {
+    const alone = pieces.length === 1 ? scan : scanYaml(piece);
+    const text = piece.split('\n');
+    if (piece.endsWith('\n')) text.pop();
+    const first = alone.unplacedLines[0] ?? text.length + 1;
+    for (let i = 0; i < text.length; i++) {
+      const line = text[i]!.replace(/\r$/, '');
+      if (/^\ufeff?[ \t]*$/.test(line)) continue;
+      if (unplaced.has(above + i + 1) !== i + 1 >= first) {
+        return `line ${above + i + 1} is ${i + 1 >= first ? 'after a refused line and is not' : 'reported and should not be'}: ${line}`;
+      }
+      if (ODD_BREAK.test(line) && i + 1 < first) return `line ${above + i + 1} has an odd line break and is not reported`;
     }
-  });
-  const indentOf = (line: string): number => /^\ufeff?( *)/.exec(line)![1]!.length;
-  /** A tab in the indentation makes a line deeper than any other. */
-  const isUnder = (line: string, indent: number): boolean => indentOf(line) > indent || /^\ufeff? *\t/.test(line);
-  let under = Infinity;
-  for (let i = 0; i < text.length; i++) {
-    const line = text[i]!;
-    const isReported = unplaced.has(i + 1);
-    if (ODD_BREAK.test(line) && !isReported) return `line ${i + 1} has an odd line break and is not reported`;
-    if (/^[ \t]*$/.test(line)) continue;
-    if (under === Infinity) {
-      // Nothing refused is open above.
-    } else if (/^\ufeff?(---|\.\.\.)([ \t]|$)/.test(line) || !isUnder(line, under)) under = Infinity;
-    else if (!isReported) return `line ${i + 1} is under a refused line and is not reported: ${line}`;
-    if (under === Infinity && isReported && !inside.has(i + 1) && opensLinesUnder(line)) under = indentOf(line);
+    if (first <= text.length) {
+      const before = scanYaml(text.slice(0, first - 1).map((line) => line + '\n').join(''));
+      if (before.unplacedLines.length > 0) return `line ${above + before.unplacedLines[0]!} is reported only when the text ends below it`;
+      if (written(before) !== written(alone)) return `line ${above + first} changed what is read above it`;
+    }
+    whole.documents.push(...JSON.parse(written(alone, above))[0]);
+    whole.comments.push(...JSON.parse(written(alone, above))[1]);
+    above += text.length;
   }
-  return null;
+  return written(whole) === written(scan) ? null : 'a document reads otherwise when it is alone';
 }
 
 /** A small repeatable generator, so a failure names inputs that can be run again. */
@@ -732,14 +733,18 @@ describe('ranges', () => {
   });
 });
 
-describe('text that cannot be read', () => {
-  /** Scan a text with a line that is refused, and check the promises hold. */
-  function broken(content: string): YamlScan {
-    const scan = scanYaml(content);
-    expect(brokenPromise(content, scan)).toBeNull();
-    return scan;
-  }
+/** The lines reported, the comments and the documents, once the promises are checked. */
+function outcome(content: string): { unplaced: number[]; comments: string[]; documents: unknown[] } {
+  const scan = scanYaml(content);
+  expect(brokenPromise(content, scan)).toBeNull();
+  return {
+    unplaced: scan.unplacedLines,
+    comments: scan.comments.map((range) => covered(content, range)),
+    documents: scan.documents.map(plain),
+  };
+}
 
+describe('text that cannot be read', () => {
   it.each([
     ['a second colon in a plain value', '  msg: echo foo: bar'],
     ['a colon in quotes that are part of a plain value', "  shell: echo 'a: b'"],
@@ -753,17 +758,56 @@ describe('text that cannot be read', () => {
     ['a tab for indentation', '\tmsg: dummy'],
     ['a statement of a template', '{% if dummy %}'],
     ['an indentation of no open collection', ' msg: dummy'],
-  ])('costs only its own line: %s', (_name, line) => {
-    const scan = broken(lines('- hosts:', '    a', '  ping:', line, '  after: 1', '- next: 2'));
-    expect(scan.unplacedLines).toEqual([4]);
-    expect(plain(at(scan, 0, 'after'))).toBe('1');
-    expect(plain(at(scan, 1))).toEqual({ next: '2' });
+  ])('ends the reading up to the next marker: %s', (_name, line) => {
+    expect(outcome(lines('- hosts: # one', '    a', '  ping:', line, '  after: 1 # two', '- next: 2', '---', '- z # three')))
+      .toEqual({ unplaced: [4, 5, 6], comments: ['# one', '# three'], documents: [[{ hosts: 'a', ping: null }], ['z']] });
   });
 
-  it('reports a key or a line below a plain value that already ended', () => {
-    expect(broken(lines('a: b', '  c: dummy', 'd: 1')).unplacedLines).toContain(2);
-    expect(broken(lines('a: b # c', '  dummy', 'd: 1')).unplacedLines).toEqual([2]);
-    expect(broken(lines('a: 1', '- dummy', 'd: 1')).unplacedLines).toEqual([2]);
+  it('stops at a key or a line below a plain value that already ended', () => {
+    expect(outcome(lines('a: b', '  c: dummy', 'd: 1'))).toEqual({ unplaced: [2, 3], comments: [], documents: [{ a: 'b' }] });
+    expect(outcome(lines('a: b # c', '  dummy', 'd: 1'))).toEqual({ unplaced: [2, 3], comments: ['# c'], documents: [{ a: 'b' }] });
+    expect(outcome(lines('a: 1', '- dummy', 'd: 1'))).toEqual({ unplaced: [2, 3], comments: [], documents: [{ a: '1' }] });
+    expect(outcome(lines('a: b', '  more', '  c: dummy'))).toEqual({ unplaced: [3], comments: [], documents: [{ a: 'b more' }] });
+  });
+
+  it('starts again at either marker, and at nothing that only looks like one', () => {
+    expect(outcome(lines('a: 1', '] dummy', '...', 'b: 2', '] dummy', '--- # c', 'd: 3')))
+      .toEqual({ unplaced: [2, 5], comments: ['# c'], documents: [{ a: '1' }, { b: '2' }, { d: '3' }] });
+    expect(outcome(lines('a: 1', '] dummy', ' ---', '---b: 2', '....', '# dummy', '- ---')))
+      .toEqual({ unplaced: [2, 3, 4, 5, 6, 7], comments: [], documents: [{ a: '1' }] });
+  });
+
+  it('refuses the line of a marker for what is after it, and the document with it', () => {
+    for (const marker of ['--- a: dummy', '--- "dummy" x', '--- "dummy', '--- [dummy', '--- |x', '... dummy', '--- ] # dummy']) {
+      expect(outcome(lines('a: 1', marker, 'b: 2', '# c', '---', 'd: 3')), marker)
+        .toEqual({ unplaced: [2, 3, 4], comments: [], documents: [{ a: '1' }, { d: '3' }] });
+    }
+  });
+
+  it('refuses a quote or a bracket from the line that opens it', () => {
+    for (const [open, close] of [['"x', '  dummy" y'], ["'x", "  dummy' y"], ['[x, # c', '  dummy] y'], ['{ x: 1,', '  y: z } y'], ['[x,', '  y: z: dummy ]'], ['[', '  "dummy" y ]'], ['[ # c', '  "dummy ]']]) {
+      expect(outcome(lines('a: 1', `b: ${open}`, close!, 'c: 1', '---', 'd: 2')), open)
+        .toEqual({ unplaced: [2, 3, 4], comments: [], documents: [{ a: '1' }, { d: '2' }] });
+      expect(outcome(lines('b:', `  ${open}`, `  ${close}`, 'c: 1')), open).toEqual({ unplaced: [2, 3, 4], comments: [], documents: [{ b: null }] });
+    }
+  });
+
+  it('refuses a block scalar from a header that cannot be read', () => {
+    for (const header of ['|x', '>99', '| dummy', '|0', '|--', '|#c']) {
+      expect(outcome(lines('a: 1', `b: ${header}`, '  # dummy', '  c: dummy', 'd: 1')), header)
+        .toEqual({ unplaced: [2, 3, 4, 5], comments: [], documents: [{ a: '1' }] });
+    }
+  });
+
+  it('ends a block scalar at a line with too little indentation, which it refuses', () => {
+    expect(outcome(lines('a: |', '    x', '', '  # note', '  dummy', 'b: 1')))
+      .toEqual({ unplaced: [5, 6], comments: ['# note'], documents: [{ a: 'x\n' }] });
+  });
+
+  it('refuses what is nested too deep, and what is after it', () => {
+    for (const deep of ['['.repeat(300) + ']'.repeat(300), '- '.repeat(300) + 'x']) {
+      expect(outcome(lines('- a', deep, '- dummy', '---', 'b: 1'))).toEqual({ unplaced: [2, 3], comments: [], documents: [['a'], { b: '1' }] });
+    }
   });
 
   it.each([
@@ -772,18 +816,17 @@ describe('text that cannot be read', () => {
     ['a mapping that stops inside a quote', ['b: { x: 1,', '  y: "dummy }']],
     ['a double quote', ['b: "x', '  dummy']],
     ['a single quote', ["b: 'x", "  it''s dummy"]],
-  ])('reports every line of one that never closes, and reads what is around it: %s', (_name, open) => {
-    const scan = broken(lines('---', 'a: 1', ...open, '---', 'c: 2'));
-    expect(scan.unplacedLines).toEqual([3, 4]);
-    expect(scan.documents).toHaveLength(2);
-    expect(plain(at(scan, 'a'))).toBe('1');
-    expect(plain(scan.documents[1]!)).toEqual({ c: '2' });
+  ])('refuses one that never closes up to the marker, and reads what is around it: %s', (_name, open) => {
+    expect(outcome(lines('---', 'a: 1', ...open, '---', 'c: 2')))
+      .toEqual({ unplaced: [3, 4], comments: [], documents: [{ a: '1' }, { c: '2' }] });
   });
 
-  it('reports a directive and a key that is a collection', () => {
-    const scan = broken(lines('%YAML 1.2', '---', 'a: 1', '? [b, c]', ': dummy'));
-    expect(scan.unplacedLines).toEqual(expect.arrayContaining([1, 4, 5]));
-    expect(plain(at(scan, 'a'))).toBe('1');
+  it('refuses a directive up to the marker, and a key that is not a scalar', () => {
+    expect(outcome(lines('%YAML 1.2', '# dummy', '---', 'a: 1', '? [b, c]', ': dummy')))
+      .toEqual({ unplaced: [1, 2, 5, 6], comments: [], documents: [{ a: '1' }] });
+    for (const key of ['? dummy', '[b, c]: 1', '{ b: c }: 1', '? *b']) {
+      expect(outcome(lines('a: 1', key, 'd: 1')), key).toEqual({ unplaced: [2, 3], comments: [], documents: [{ a: '1' }] });
+    }
   });
 
   it.each(ALL)('leaves no letter unaccounted for: %s', (name, content) => {
@@ -815,7 +858,7 @@ describe('text that cannot be read', () => {
     }
   });
 
-  it('nor when a line that is refused opens something, wherever it stands', () => {
+  it('nor when a line that is refused opens something, which stops the reading at that line', () => {
     const next = random(23);
     const pick = <T>(from: T[]): T => from[Math.floor(next() * from.length)]!;
     /** What stands before the refused line, and the indentation of a key there. */
@@ -830,20 +873,14 @@ describe('text that cannot be read', () => {
       const opener = pick(openers);
       const refused = ' '.repeat(indent) + pick(refusals) + opener;
       const body = Array.from({ length: 1 + Math.floor(next() * 4) }, () => ' '.repeat(indent + 1 + Math.floor(next() * 5)) + pick(under));
-      const after = ' '.repeat(indent) + 'after: 1';
-      const content = lines(start, refused, ...body, after);
-      const scan = scanYaml(content);
+      const after = [' '.repeat(indent) + 'after: 1', '# dummy', '- b'];
+      const content = lines(start, refused, ...body, ...after);
       const said = JSON.stringify(content);
+      const scan = scanYaml(content);
       expect(brokenPromise(content, scan), said).toBeNull();
-      const first = start.split('\n').length + 1;
-      const isBlank = (line: number): boolean => line > first && !body[line - first - 1]!.trim();
-      const lost = [refused, ...body].map((_, i) => first + i).filter((line) => !isBlank(line));
-      expect(scan.unplacedLines, said).toEqual(expect.arrayContaining(lost));
+      expect(scan.unplacedLines[0], said).toBe(start.split('\n').length + 1);
       expect(scan.comments, said).toEqual([]);
-      // What a quote or a bracket left open costs further down is not promised.
-      if (/^["'[{]/.test(opener)) continue;
-      expect(scan.unplacedLines.filter((line) => !isBlank(line) || line > first + body.length), said).toEqual(lost);
-      expect(scan.documents.map(plain), said).toEqual(readAll(lines(start, after)));
+      expect(scan.documents, said).toEqual(scanYaml(lines(start)).documents);
     }
   });
 
@@ -857,27 +894,16 @@ describe('text that cannot be read', () => {
   });
 });
 
-describe('what a refused line opens', () => {
-  /** The lines reported, the comments and the documents, once the promises are checked. */
-  function outcome(content: string): { unplaced: number[]; comments: string[]; documents: unknown[] } {
-    const scan = scanYaml(content);
-    expect(brokenPromise(content, scan)).toBeNull();
-    return {
-      unplaced: scan.unplacedLines,
-      comments: scan.comments.map((range) => covered(content, range)),
-      documents: scan.documents.map(plain),
-    };
-  }
-
+describe('what stands under or after a refused line', () => {
   it.each([
     ['a templated key', '{{ app }}.conf: |'],
     ['a second colon', 'shell: echo foo: |'],
     ['a folded one', 'shell: echo foo: >-'],
     ['an indentation and a comment in the header', 'shell: echo foo: |2- # why'],
     ['a vault value', '{{ app }}_password: !vault |'],
-  ])('takes the text of a block scalar with it: %s', (_name, refused) => {
+  ])('is not read when the line opens a block scalar: %s', (_name, refused) => {
     expect(outcome(lines('- name: x', `  ${refused}`, '    # token dummy', '    a b', '    password: dummy', '  after: 1')))
-      .toEqual({ unplaced: [2, 3, 4, 5], comments: [], documents: [[{ name: 'x', after: '1' }]] });
+      .toEqual({ unplaced: [2, 3, 4, 5, 6], comments: [], documents: [[{ name: 'x' }]] });
   });
 
   it.each([
@@ -885,101 +911,64 @@ describe('what a refused line opens', () => {
     ['a single quote', "msg: a: 'start", "    password: dummy'"],
     ['a bracket', 'msg: a: [x,', '    password: dummy ]'],
     ['a brace', '{{ app }}: { x: 1,', '    password: dummy }'],
-  ])('takes the lines under an open quote or bracket with it: %s', (_name, refused, last) => {
-    const { unplaced, comments, documents } = outcome(lines('- name: x', `  ${refused}`, '    # token dummy', last, '---', 'b: 1'));
-    expect({ unplaced, comments, documents }).toEqual({ unplaced: [2, 3, 4], comments: [], documents: [[{ name: 'x' }], { b: '1' }] });
-  });
-
-  it('takes nothing when it only looks as if it opened something', () => {
-    // A pipe that ends a plain value, a quote inside a word, a header in a comment.
-    expect(read(lines('- shell: echo foo |', '    grep b', '  after: 1'))).toEqual([{ shell: 'echo foo | grep b', after: '1' }]);
-    for (const refused of ["msg: note: don't", 'msg: a: b # c: |', 'msg: a: "b"', 'msg: a: [b]']) {
-      expect(outcome(lines('- name: x', `  ${refused}`, '  after: 1', '  # note')), refused)
-        .toMatchObject({ unplaced: [2], documents: [[{ name: 'x', after: '1' }]] });
-    }
-  });
-
-  it('takes the lines under it with it when a tab indents it', () => {
-    for (const opener of ['shell: |', 'shell: !vault >-', 'settings:']) {
-      expect(outcome(lines('- name: x', `\t${opener}`, '    # token dummy', '\t  # another', '    password: dummy', '- next: 1')), opener)
-        .toEqual({ unplaced: [2, 3, 4, 5], comments: [], documents: [[{ name: 'x' }, { next: '1' }]] });
-    }
-    expect(outcome(lines('- name: x', '\tmsg: "start', '    # token dummy', '    password: dummy"', '---', 'b: 1')))
+  ])('is not read when the line leaves a quote or a bracket open: %s', (_name, refused, last) => {
+    expect(outcome(lines('- name: x', `  ${refused}`, '    # token dummy', last, '---', 'b: 1')))
       .toEqual({ unplaced: [2, 3, 4], comments: [], documents: [[{ name: 'x' }], { b: '1' }] });
   });
 
-  it('takes only the line itself when a tab indents it and it opens nothing', () => {
-    expect(outcome(lines('- name: x', '\tshell: y', '  # note', '  after: 1')))
-      .toEqual({ unplaced: [2], comments: ['# note'], documents: [[{ name: 'x', after: '1' }]] });
-  });
-
-  it('takes the children of a key with it, and gives them to no other key', () => {
-    for (const key of ['{{ env }}_settings:', '{{ env }}_settings: # note', 'msg: careful:']) {
-      expect(outcome(lines('- vars:', `  ${key}`, '    password: x', '    deep:', '      - y', '  after: 1')), key)
-        .toEqual({ unplaced: [2, 3, 4, 5], comments: [], documents: [[{ vars: null, after: '1' }]] });
+  it('is not read under a tab', () => {
+    for (const refused of ['shell: |', 'settings:', 'msg: "start', 'shell: y']) {
+      expect(outcome(lines('- name: x', `\t${refused}`, '    # token dummy', '    password: dummy', '- next: 1')), refused)
+        .toEqual({ unplaced: [2, 3, 4, 5], comments: [], documents: [[{ name: 'x' }]] });
     }
   });
 
-  it('takes the items beside a key with it too', () => {
-    expect(outcome(lines('- vars:', '  {{ env }}_list:', '  - password: x', '    user: y', '  after: 1')))
-      .toEqual({ unplaced: [2, 3, 4], comments: [], documents: [[{ vars: null, after: '1' }]] });
-    expect(outcome(lines('a:', '- b', '{{ c }}:', '- dummy', '- dummy', 'd: 1')))
-      .toEqual({ unplaced: [3, 4, 5], comments: [], documents: [{ a: ['b'], d: '1' }] });
+  it('is given to no key above', () => {
+    for (const refused of ['{{ env }}_settings:', 'msg: careful: # note', '{% if x %}']) {
+      expect(outcome(lines('- vars:', `  ${refused}`, '    password: x', '  - y', '  after: 1')), refused)
+        .toEqual({ unplaced: [2, 3, 4, 5], comments: [], documents: [[{ vars: null }]] });
+    }
   });
 
-  it('leaves a value to its key past the statement of a template', () => {
-    expect(outcome(lines('- vars:', '  {% if x %}', '    password: x', '{% endif %}', '  after: 1')))
-      .toEqual({ unplaced: [2, 4], comments: [], documents: [[{ vars: { password: 'x' }, after: '1' }]] });
-    expect(outcome(lines('a:', '{% if x %}', '- b', '{% endif %}', '- c')))
-      .toEqual({ unplaced: [2, 4], comments: [], documents: [{ a: ['b', 'c'] }] });
+  it('is given to no item above when the line starts with a dash, which adds no item', () => {
+    expect(outcome(lines('- name: one', '  shell: y', '- name: a: b', '  shell: x', '- name: two')))
+      .toEqual({ unplaced: [3, 4, 5], comments: [], documents: [[{ name: 'one', shell: 'y' }]] });
+    expect(outcome(lines('- hosts: all', '  tasks:', '    - name: a: b', '      shell: x', '  roles:', '    - c')))
+      .toEqual({ unplaced: [3, 4, 5, 6], comments: [], documents: [[{ hosts: 'all', tasks: null }]] });
+    expect(outcome(lines('- name: a: b', '  shell: x', '- name: two'))).toEqual({ unplaced: [1, 2, 3], comments: [], documents: [] });
   });
 
-  it('takes the text of a block scalar in a place where no key can be', () => {
-    expect(outcome(lines('- a: 1', ' k: |', '    secret: x', '    # dummy', '- b: 2')))
-      .toEqual({ unplaced: [2, 3, 4], comments: [], documents: [[{ a: '1' }, { b: '2' }]] });
-  });
-});
-
-describe('a refused line that starts with a dash', () => {
-  function outcome(content: string): { unplaced: number[]; documents: unknown[] } {
-    const scan = scanYaml(content);
-    expect(brokenPromise(content, scan)).toBeNull();
-    return { unplaced: scan.unplacedLines, documents: scan.documents.map(plain) };
-  }
-
-  it('ends the item before it, and holds nothing', () => {
-    expect(outcome(lines('- name: one', '  shell: y', '- name: a: b', '  shell: x', '  vars:', '    c: 1', '- name: two')))
-      .toEqual({ unplaced: [3, 4, 5, 6], documents: [[{ name: 'one', shell: 'y' }, null, { name: 'two' }]] });
+  it('is read when the line only looks as if it could not be', () => {
+    expect(read(lines('- shell: echo foo |', '    grep b', '  after: 1'))).toEqual([{ shell: 'echo foo | grep b', after: '1' }]);
+    expect(read(lines('- name: one', '- name: "a: b"', '  shell: x'))).toEqual([{ name: 'one' }, { name: 'a: b', shell: 'x' }]);
+    expect(read(lines("- msg: don't [", '  after: "{% if x %}"', '- b'))).toEqual([{ msg: "don't [", after: '{% if x %}' }, 'b']);
   });
 
-  it('does so beside the key that holds the sequence, and in one inside another', () => {
-    expect(outcome(lines('tasks:', '- name: one', '- {{ name }}: b', '  shell: x', 'roles:', '- c')))
-      .toEqual({ unplaced: [3, 4], documents: [{ tasks: [{ name: 'one' }, null], roles: ['c'] }] });
-    expect(outcome(lines('- name: one', '  loop:', '    - a', '    - b: c: d', '      e: 1', '    - f', '  shell: y', '- g')))
-      .toEqual({ unplaced: [4, 5], documents: [[{ name: 'one', loop: ['a', null, 'f'], shell: 'y' }, 'g']] });
-  });
-
-  it('does so as the first item, whose keys are not given to the key above', () => {
-    expect(outcome(lines('- name: a: b', '  shell: x', '- name: two')))
-      .toEqual({ unplaced: [1, 2], documents: [[null, { name: 'two' }]] });
-    expect(outcome(lines('- hosts: all', '  tasks:', '    - name: a: b', '      shell: x', '    - name: two', '  roles:', '    - c')))
-      .toEqual({ unplaced: [3, 4], documents: [[{ hosts: 'all', tasks: [null, { name: 'two' }], roles: ['c'] }]] });
-  });
-
-  it('is no item where none can stand', () => {
-    expect(outcome(lines('a: 1', '- b: c: d', 'e: 1'))).toEqual({ unplaced: [2], documents: [{ a: '1', e: '1' }] });
-  });
-
-  it('is not what a quoted colon makes', () => {
-    expect(outcome(lines('- name: one', '- name: "a: b"', '  shell: x')))
-      .toEqual({ unplaced: [], documents: [[{ name: 'one' }, { name: 'a: b', shell: 'x' }]] });
+  /** Each was once read as something it is not: by review, then by fuzzing. */
+  it.each<[string, number[], unknown[]]>([
+    ['- vars:\n  {{ env }}_settings:\n  # note\n    password: x', [2, 3, 4], [[{ vars: null }]]],
+    ['- name: a: b\n# note\n  shell: x', [1, 2, 3], []],
+    ['a:\n    "start\n  password: dummy" x', [2, 3], [{ a: null }]],
+    ['q: "open\na:\n    |\n  # token dummy\n  text', [1, 2, 3, 4, 5], []],
+    ['- name: one\n# note\r- name: two\n  shell: dummy', [2, 3], [[{ name: 'one' }]]],
+    ['  tasks:\n    - name: one\n\t- name: two\n      args: dummy', [3, 4], [{ tasks: [{ name: 'one' }] }]],
+    ['a: |\n  foo\n\u0085\n  # token dummy\n', [3, 4], [{ a: 'foo\n' }]],
+    ["- vars:\n  {{ x | join(', ') }}_list:\n  - password: dummy", [2, 3], [[{ vars: null }]]],
+    // The second line is more of the plain value: a brace inside one is a letter.
+    ['k: 1\n  {{ a\n\tb:\n  # dummy', [3, 4], [{ k: '1 {{ a' }]],
+    ['[token: !vau] |\n    text', [1, 2], []],
+    ['- k:\n  - a: |\n      x\rz: |\n  - name: dummy', [3, 4], [[{ k: [{ a: '' }] }]]],
+    ['x:\n  y: 1\n- a: b: c\n  z: 2', [3, 4], [{ x: { y: '1' } }]],
+    ['{{ k }}: !vault\n  text', [1, 2], []],
+  ])('is unplaced, and the tree is what stands above: %j', (content, unplaced, documents) => {
+    expect(outcome(content)).toEqual({ unplaced, comments: [], documents });
   });
 });
 
 describe('a line break that only Ansible sees', () => {
   const BREAKS: Array<[string, string]> = [['a lone CR', '\r'], ['U+0085', '\u0085'], ['U+2028', '\u2028'], ['U+2029', '\u2029']];
 
-  it.each(BREAKS)('costs its line, whatever it is in: %s', (_name, end) => {
+  it.each(BREAKS)('stops the reading at its line, whatever it is in: %s', (_name, end) => {
     for (const line of [
       `# rotate monthly${end}db_password: dummy`,
       `x: 1 # note${end}db_password: dummy`,
@@ -989,27 +978,21 @@ describe('a line break that only Ansible sees', () => {
       `x${end}y: 1`,
       `x: &a${end}b 1`,
     ]) {
-      const content = lines('a: 1', line, 'b: 2');
-      const scan = scanYaml(content);
-      expect(scan.unplacedLines, JSON.stringify(line)).toEqual([2]);
-      expect(scan.comments.filter((range) => ODD_BREAK.test(covered(content, range))), JSON.stringify(line)).toEqual([]);
-      expect(plain(at(scan, 'a'))).toBe('1');
-      expect(plain(at(scan, 'b'))).toBe('2');
+      expect(outcome(lines('a: 1', line, 'b: 2', '---', 'c: 3')), JSON.stringify(line))
+        .toEqual({ unplaced: [2, 3], comments: [], documents: [{ a: '1' }, { c: '3' }] });
     }
   });
 
-  it.each(BREAKS)('costs a line of a block scalar: %s', (_name, end) => {
-    const scan = scanYaml(lines('a: |', `  x${end}db_password: dummy`, 'b: 2'));
-    expect(scan.unplacedLines).toContain(2);
-    expect(plain(at(scan, 'b'))).toBe('2');
+  it.each(BREAKS)('ends a plain or a block scalar above its line: %s', (_name, end) => {
+    expect(outcome(lines('a: |', '  x', `  y${end}password: dummy`, 'b: 2'))).toEqual({ unplaced: [3, 4], comments: [], documents: [{ a: 'x\n' }] });
+    expect(outcome(lines('a: >-', `  y${end}password: dummy`, 'b: 2'))).toEqual({ unplaced: [2, 3], comments: [], documents: [{ a: '' }] });
+    expect(outcome(lines('a: x', `  y${end}password: dummy`, 'b: 2'))).toEqual({ unplaced: [2, 3], comments: [], documents: [{ a: 'x' }] });
   });
 
-  it.each(BREAKS)('takes with its line what the text after it opens: %s', (_name, end) => {
-    for (const line of [`# rotate monthly${end}db_password: |`, `x: 1${end}settings:`]) {
-      const scan = scanYaml(lines('a:', line, '  # token dummy', '  password: dummy', 'b: 2'));
-      expect(scan.unplacedLines, JSON.stringify(line)).toEqual([2, 3, 4]);
-      expect(scan.comments).toEqual([]);
-      expect(scan.documents.map(plain)).toEqual([{ a: null, b: '2' }]);
+  it.each(BREAKS)('refuses a quote or a bracket from the line that opens it: %s', (_name, end) => {
+    for (const [open, close] of [['"x', '"'], ["'x", "'"], ['[x,', ']'], ['{ x,', '}']]) {
+      expect(outcome(lines('a: 1', `b: ${open}`, `  y${end}z`, close!, 'c: 1')), open)
+        .toEqual({ unplaced: [2, 3, 4, 5], comments: [], documents: [{ a: '1' }] });
     }
   });
 
@@ -1018,7 +1001,9 @@ describe('a line break that only Ansible sees', () => {
   });
 
   it('is a CR before a CRLF', () => {
-    expect(scanYaml('a: 1\r\r\nb: 2\r\n').unplacedLines).toEqual([1]);
+    expect(outcome('a: 1\r\nb: 2\r\r\nc: 3\r\n')).toEqual({ unplaced: [2, 3], comments: [], documents: [{ a: '1' }] });
+    // At the very end of a text too, where no newline follows.
+    expect(outcome('a: 1\nb: 2\r')).toEqual({ unplaced: [2], comments: [], documents: [{ a: '1' }] });
   });
 });
 
@@ -1130,6 +1115,12 @@ describe('the time a large file takes', () => {
     'refused keys each one space deeper': (size) => deeper('{{ k }}:', size),
     'quotes left open each one space deeper': (size) => deeper('{{ k }}: "x', size),
     'refused lines that open something': (size) => fill('{{ k }}: |\n  a: b\n{{ k }}:\n- c\n- d: e: f\n  g: 1\n', size),
+    'an odd line break on each line': (size) => fill('  |\u2028\n', size),
+    'an error on the first line': (size) => '] x\n' + fill('- name: a\n  shell: |\n    # b\n', size),
+    'an open quote on the first line': (size) => 'a: "x\n' + fill('- name: a\n  shell: |\n    # b\n', size),
+    'an error in each of many documents': (size) => fill('a: 1\nb: c: d\n# e\n---\n', size),
+    'an open quote in each of many documents': (size) => fill('a: "x\n  b\n---\n- [c, {\n...\n', size),
+    'an odd line break in each of many documents': (size) => fill('a: |\n  b\n  c\rd\n---\n', size),
     'comments and markers': (size) => fill('# word\n---\n&a !b\n', size),
   };
 
