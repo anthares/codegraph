@@ -1062,3 +1062,16 @@ describe('known limits of ansible file classification', () => {
     expect(classify(`roles/common/${role}/tasks/install.yml`, TASKS)).toBe('none');
   });
 });
+
+describe('a root playbook of any name beside many files under an ansible folder', () => {
+  it('is found, and so is a play among them beside many root files', () => {
+    const files: Record<string, string> = { 'web.yml': PLAY };
+    for (let i = 0; i < 600; i++) files[`ansible/data${i}/notes.yml`] = PLAIN;
+    expect(detects(files)).toBe(true);
+    delete files['web.yml'];
+    for (let i = 0; i < 600; i++) files[`note${i}.yml`] = PLAIN;
+    expect(detects(files)).toBe(false);
+    files['ansible/web.yml'] = PLAY;
+    expect(detects(files)).toBe(true);
+  });
+});
