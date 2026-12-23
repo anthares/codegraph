@@ -1075,3 +1075,22 @@ describe('a root playbook of any name beside many files under an ansible folder'
     expect(detects(files)).toBe(true);
   });
 });
+
+describe('values inside an item that go on in its own column', () => {
+  it.each<[string, string]>([
+    ['a nested bracket closed there', '- hosts: all\n  vars:\n    a: {\n      b: 1\n  }\n  tasks: []\n'],
+    ['a nested quoted text', '- hosts: all\n  vars:\n    a: "x\n  more words"\n  tasks: []\n'],
+    ['a value that starts below its key', '- hosts: all\n  vars:\n    {\n  app_port: 80\n  }\n  tasks: []\n'],
+  ])('are no keys of the play: %s', (_what, content) => {
+    expect(classify('site.yml', content)).toBe('playbook');
+  });
+
+  it('an import_playbook beside a key Ansible cannot have is not a playbook', () => {
+    expect(classify('all.yml', '- import_playbook: web.yml\n  tls/secret: x\n')).toBe('none');
+    expect(classify('all.yml', '- import_playbook: web.yml\n  tags: [web]\n')).toBe('playbook');
+  });
+
+  it('an open quote takes the items after it, as it does for Ansible', () => {
+    expect(classify('roles/web/tasks/main.yml', `- name: "open\n  command: a\n${TASKS.slice(4)}`)).toBe('none');
+  });
+});
