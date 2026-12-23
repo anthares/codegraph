@@ -9,7 +9,12 @@
  *
  * Reading never throws, whatever the text. It costs in proportion to the size
  * of the text, whatever its shape (docs/design/large-file-performance.md).
+ *
+ * The parser is in `yaml-reader.ts`. It need not be trusted with the promise
+ * made by `unplacedLines`: that is checked here, on what it returns.
  */
+
+import { YamlReader } from './yaml-reader';
 
 /**
  * A piece of the text. Lines count from 1 and columns from 0, as a graph
@@ -109,6 +114,8 @@ export interface YamlScan {
    * an item of an open one would. A quote or bracket that is never closed costs
    * at least the lines indented under it, and at most every line up to the next
    * document marker; so may one that closes on a later line with text after it.
+   * So does a block scalar whose header cannot be read, or that stands where
+   * nothing can: the lines indented under it are its text, never keys.
    *
    * YAML that Ansible files have no use for is reported here instead of being
    * read: directives, and keys that are not scalars. So may be anything
@@ -119,6 +126,58 @@ export interface YamlScan {
 }
 
 /** Read a whole YAML file. */
-export function scanYaml(_content: string): YamlScan {
-  throw new Error('not implemented');
+export function scanYaml(content: string): YamlScan {
+  const lines = content.split('\n');
+  const terminated = lines[lines.length - 1] === '';
+  if (terminated) lines.pop();
+  const offsets: number[] = [];
+  let offset = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    offsets.push(offset);
+    offset += line.length + 1;
+    // The `\r` belongs to the line ending, which the last line may not have.
+    if (line.endsWith('\r') && (terminated || i < lines.length - 1)) lines[i] = line.slice(0, -1);
+  }
+
+  const { documents, comments, properties, refused } = new YamlReader({ lines, terminated }).read();
+  const shown = [...comments, ...properties];
+  for (const document of documents) collectScalars(document, shown);
+
+  // The promise of `unplacedLines`, kept whatever the reader did: every
+  // character that nothing accounts for costs its line.
+  const accounted = new Uint8Array(content.length);
+  for (const { line, column, endLine, endColumn } of shown) {
+    accounted.fill(1, offsets[line - 1]! + column, offsets[endLine - 1]! + endColumn);
+  }
+  const unplacedLines: number[] = [];
+  lines.forEach((text, i) => {
+    if (refused[i] || hasStray(text, accounted, offsets[i]!)) unplacedLines.push(i + 1);
+  });
+  return { documents, comments, unplacedLines };
+}
+
+/** What may stand between values: white space, a byte order mark, and the marks of YAML's structure. */
+const STRUCTURE = ' \t\ufeff-:.,[]{}';
+
+/** Whether a line holds a character that is in no range and is not structure. */
+function hasStray(text: string, accounted: Uint8Array, offset: number): boolean {
+  for (let i = 0; i < text.length; i++) {
+    if (!accounted[offset + i] && !STRUCTURE.includes(text[i]!)) return true;
+  }
+  return false;
+}
+
+/** Add the place of every key, scalar and alias under a value. The tree is never too deep for this. */
+function collectScalars(node: YamlNode, into: YamlRange[]): void {
+  if (node.kind === 'scalar' || node.kind === 'alias') {
+    into.push(node.range);
+  } else if (node.kind === 'mapping') {
+    for (const { key, value } of node.entries) {
+      into.push(key.range);
+      if (value) collectScalars(value, into);
+    }
+  } else {
+    for (const item of node.items) if (item) collectScalars(item, into);
+  }
 }
