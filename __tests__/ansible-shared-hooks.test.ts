@@ -354,6 +354,17 @@ inEachMode('Ansible nodes are hidden from other languages', () => {
     expect(edges(root).filter((e) => !isYaml(e.sourceFile) && isYaml(e.targetFile)).map((e) => e.text)).toEqual([]);
   });
 
+  it('an Ansible name sends no reference to a resolver it would not have reached', async () => {
+    // A crate's own name, called: Cargo's resolver would link it to the crate's file.
+    const crate: Files = {
+      'Cargo.toml': '[package]\nname = "shop"\nversion = "0.1.0"\n',
+      'src/common.rs': 'pub fn helper() {}\n',
+      'src/main.rs': 'fn main() {\n    common();\n}\n',
+    };
+    const alone = codeEdges((await index(crate)).root);
+    expect(codeEdges((await index({ ...crate, ...NAMESAKES })).root)).toEqual(alone);
+  });
+
   it('a role or handler a sync adds is not what an unlinked call was waiting for', async () => {
     const { root, cg } = await index({ ...CALLERS['a Python call'], ...CALLERS['a JSX tag'], 'ansible.cfg': '[defaults]\n', 'other.yml': '---\n- hosts: all\n  tasks: []\n' });
     write(root, NAMESAKES);
@@ -425,6 +436,7 @@ describe('the name a failed reference waits under', () => {
     [notifyRef('nginx : restart nginx'), 'restart nginx'],
     // A role given by its path is named after its folder.
     [roleRef('../common'), 'common'],
+    [roleRef('../common/'), 'common'],
     [roleRef('../shared/geerlingguy.nginx'), 'geerlingguy.nginx'],
     // A path waits for the file's entry, named by the file's stem, with or without the extension.
     [includeRef('firewall.yml'), 'firewall'],
@@ -594,6 +606,30 @@ describe('a flow query holding Ansible names of several words', () => {
       'extra.yml': ansibleFile(`---\n- name: ${name}\n  ansible.builtin.command: "true"\n`, run(name)),
     });
     expect(namesIn(resolveNamedTokens(cg, `${name} restart nginx`).named.values())).toContain(name);
+  });
+
+  it('finds names written with quotes and punctuation around them', async () => {
+    const { cg } = await index({ ...WEB, ...SERVER });
+    const query = 'Does "Configure web servers", through nginx, reach `Install nginx package` (restart nginx)?';
+    expect(namesIn(resolveNamedTokens(cg, query).named.values()))
+      .toEqual(['Configure web servers', 'Install nginx package', 'nginx', 'restart nginx']);
+  });
+
+  it('takes the longer of two names where one is part of the other', async () => {
+    const file = (name: string): AnsibleFile =>
+      ansibleFile(`---\n- name: ${name}\n  ansible.builtin.command: "true"\n`, run(name));
+    const { cg } = await index({ ...WEB, 'a.yml': file('nginx package'), 'b.yml': file('Install nginx package now') });
+    const named = (query: string): string[] => namesIn(resolveNamedTokens(cg, query).named.values());
+    // `nginx` is a word of the query by itself, and a role.
+    expect(named('Install nginx package now restart nginx')).toEqual(['Install nginx package now', 'nginx', 'restart nginx']);
+    expect(named('nginx package restart nginx')).toEqual(['nginx', 'nginx package', 'restart nginx']);
+  });
+
+  // Known limit, for a bounded cost.
+  it('looks for names in the first hundred words of a query', async () => {
+    const { cg } = await index({ ...WEB, ...SERVER });
+    const query = `Install nginx package ${'word '.repeat(100)}restart nginx Configure web servers`;
+    expect(namesIn(resolveNamedTokens(cg, query).named.values())).not.toContain('Configure web servers');
   });
 
   it('makes no more lookups for a query of ten thousand words than for one of a thousand', async () => {
