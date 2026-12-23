@@ -643,3 +643,13 @@ describe('ansible files that are copied to hosts', () => {
     ['tasks', 'my-templates/tasks/setup.yml', TASKS],
   ]);
 });
+
+describe('a root playbook beside many files under an ansible folder', () => {
+  it('is still found', () => {
+    const files: Record<string, string> = { 'site.yml': PLAY };
+    for (let i = 0; i < 600; i++) files[`ansible/data${i}/notes.yml`] = PLAIN;
+    expect(detects(files)).toBe(true);
+    delete files['site.yml'];
+    expect(detects(files)).toBe(false);
+  });
+});
