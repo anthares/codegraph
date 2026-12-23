@@ -563,8 +563,8 @@ export function buildDeadCodeReport(cg: CodeGraph, query: DeadCodeQuery = {}): D
   surviving.length = 0;
   surviving.push(...reachable);
 
-  const names = surviving.map((row) => row.node.name);
-  const unresolved = cg.getUnresolvedNamesAmong(surviving.map((row) => nameKey(row.node)));
+  const names = surviving.map((row) => nameKey(row.node));
+  const unresolved = cg.getUnresolvedNamesAmong(names);
   const ambiguousNames = cg.getAmbiguousReferencedNames(names);
   // Asked only about the members no earlier rule in the loop below drops.
   const hooks = byNameHookCandidates(
@@ -599,7 +599,7 @@ export function buildDeadCodeReport(cg: CodeGraph, query: DeadCodeQuery = {}): D
       excluded.unresolvedName += 1;
       continue;
     }
-    if (ambiguousNames.has(row.node.name)) {
+    if (ambiguousNames.has(nameKey(row.node))) {
       excluded.ambiguousName += 1;
       continue;
     }

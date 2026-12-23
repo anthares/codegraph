@@ -7,6 +7,8 @@ export interface Place {
   folder: AnsibleFolder | 'copied' | null;
   /** Whether that folder is one of a role under a `roles/` folder. */
   inRole: boolean;
+  /** The role's name, when `folder` is the role's own. */
+  role?: string;
 }
 
 const FOLDERS: ReadonlyMap<string, AnsibleFolder> = new Map([
@@ -55,7 +57,7 @@ export function placeOf(filePath: string): Place {
     }
     const folder = FOLDERS.get(part);
     if (!folder) continue;
-    if (inRole) return { folder, inRole };
+    if (inRole) return { folder, inRole, role: parts[i - 1]! };
     outside ??= folder;
   }
   return { folder: inRole ? null : outside, inRole };
@@ -66,8 +68,8 @@ export function placeOf(filePath: string): Place {
  * name is not Ansible's own: `staging` for `envs/staging/tasks/web.yml`.
  */
 export function roleOrFolderOf(filePath: string): string | null {
+  const { role } = placeOf(filePath);
+  if (role) return role;
   const folders = filePath.split(/[\\/]/).slice(0, -1);
-  const roles = folders.lastIndexOf('roles');
-  if (roles >= 0 && roles + 1 < folders.length) return folders[roles + 1]!;
   return folders.reverse().find((folder) => folder !== 'roles' && !FOLDERS.has(folder)) ?? null;
 }

@@ -337,6 +337,12 @@ function ansiblePhrases(cg: CodeGraph, query: string, tokens: readonly string[])
   return { phrases, alone };
 }
 
+/** Code's nodes and Ansible's: every limit below holds for each apart, so neither takes the other's places. */
+function apart(nodes: Node[]): [code: Node[], ansible: Node[]] {
+  const code = withoutAnsibleNodes(nodes);
+  return [code, code === nodes ? [] : nodes.filter(isAnsibleNode)];
+}
+
 /**
  * Resolve a query's tokens to nodes, with the overload rules described in the
  * module header. No graph traversal happens here.
@@ -378,16 +384,19 @@ export function resolveNamedTokens(
       (e) => e.provenance === 'heuristic'
     );
 
-  // Phrases first: common words must not fill MAX_NAMED before them.
+  // Phrases first: Ansible's names of one word must not fill MAX_NAMED before them.
+  let namedCode = 0;
+  let namedAnsible = 0;
   for (const t of [...phrases.keys(), ...tokens]) {
-    const hits = phrases.get(t) ?? findAllSymbols(cg, t).nodes;
-    const callable = hits.filter((n) => FLOW_CALLABLE_KINDS.has(n.kind));
-    // Ansible's come last and are counted apart, so code is picked as if alone.
-    const code = withoutAnsibleNodes(callable);
-    const cands = code === callable ? code : [...code, ...callable.filter(isAnsibleNode)];
+    const codeIsFull = namedCode > MAX_NAMED;
+    const hits = phrases.get(t) ?? (codeIsFull ? cg.getAnsibleNodesNamed([t]) : findAllSymbols(cg, t).nodes);
+    if (codeIsFull && hits.length === 0) continue;
+    const [code, ansible] = apart(hits.filter((n) => FLOW_CALLABLE_KINDS.has(n.kind)));
+    // Code first: the polymorphism note samples the head of a family.
+    const cands = ansible.length === 0 ? code : [...code, ...ansible];
     out.tokenFamily.set(t, cands);
     // A qualified or otherwise-specific name (<=3 hits) keeps all of them.
-    const specific = (n: Node): boolean => (isAnsibleNode(n) ? cands.length - code.length : code.length) <= 3;
+    const specific = (n: Node): boolean => (isAnsibleNode(n) ? ansible : code).length <= 3;
     // In directed mode every candidate is kept and the search decides: the pair
     // of overloads that actually connects IS the disambiguation, and co-naming
     // has nothing to work with when the whole query is two words.
@@ -401,15 +410,16 @@ export function resolveNamedTokens(
             const container = segs.length >= 2 ? segs[segs.length - 2] : '';
             return !!container && segPool.has(container);
           });
-    const kept = directed
-      ? rankForDirected(pick).slice(0, MAX_CANDIDATES_DIRECTED)
-      : pick.slice(0, MAX_CANDIDATES_PER_TOKEN);
+    const most = directed ? MAX_CANDIDATES_DIRECTED : MAX_CANDIDATES_PER_TOKEN;
+    const [pickCode, pickAnsible] = apart(directed ? rankForDirected(pick) : pick);
+    const kept = [...pickCode.slice(0, most), ...(namedAnsible > MAX_NAMED ? [] : pickAnsible.slice(0, most))];
     out.tokenNodes.set(
       t,
       kept.map((n) => n.id)
     );
     const precise = phrases.has(t) || isPreciseToken(t);
     for (const n of kept) {
+      if (!out.named.has(n.id)) isAnsibleNode(n) ? namedAnsible++ : namedCode++;
       out.named.set(n.id, n);
       if (specific(n)) out.uniqueNamedNodeIds.add(n.id);
       if (precise) out.preciseNamedIds.add(n.id);
@@ -431,7 +441,6 @@ export function resolveNamedTokens(
         if (out.dynNamed.size >= 12 || tokenDyn >= 4) break;
       }
     }
-    if (out.named.size > MAX_NAMED) break;
   }
   return out;
 }
@@ -759,10 +768,8 @@ export function resolveNamedSymbolFlow(
         }
         return out;
       };
-      // Ansible's names take no place of code's, nor code's of theirs.
-      const named = [...flow.named.values()];
-      const seeds = [...withoutAnsibleNodes(named).slice(0, MAX_SEEDS), ...named.filter(isAnsibleNode).slice(0, MAX_TOKENS)];
-      for (const seed of seeds) {
+      const [code, ansible] = apart([...flow.named.values()]);
+      for (const seed of [...code.slice(0, MAX_SEEDS), ...ansible.slice(0, MAX_TOKENS)]) {
         const { parent, reached } = walkCalls(calleesOf, seed, namedIds, maxHops, maxBridge);
         // Explore's rule: the DEEPEST named sink this seed can reach. Of two as
         // deep, the one whose route passes more named symbols, as in the walk.

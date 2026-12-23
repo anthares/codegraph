@@ -3475,10 +3475,13 @@ export class QueryBuilder {
    * counted**: the self-edge IS the fingerprint of the mis-resolution above, so
    * it has to count as evidence that this name resolves somewhere.
    *
+   * `names` and the answer are keys (`nameKey`): a role and a function of one
+   * name are not two symbols of it.
+   *
    * Chunked probe over `idx_nodes_name`, bounded by the caller's candidate list.
    */
   getAmbiguousReferencedNames(names: Iterable<string>): Set<string> {
-    const unique = [...new Set(names)].filter((name) => name.length > 0);
+    const unique = [...new Set([...names].map((key) => ansibleNameOf(key) ?? key))].filter((name) => name.length > 0);
     const found = new Set<string>();
     if (unique.length === 0) return found;
 
@@ -3487,8 +3490,8 @@ export class QueryBuilder {
       const placeholders = chunk.map(() => '?').join(',');
       const rows = this.db
         .prepare(
-          `SELECT name FROM (
-             SELECT n.name AS name,
+          `SELECT key FROM (
+             SELECT ${NAME_KEY_SQL} AS key,
                     EXISTS (
                       SELECT 1 FROM edges e
                        WHERE e.target = n.id AND e.kind != 'contains'
@@ -3496,11 +3499,11 @@ export class QueryBuilder {
                FROM nodes n
               WHERE n.name IN (${placeholders})
            )
-         GROUP BY name
+         GROUP BY key
            HAVING COUNT(*) > 1 AND SUM(referenced) > 0`
         )
-        .all(...chunk) as Array<{ name: string }>;
-      for (const row of rows) found.add(row.name);
+        .all(...chunk) as Array<{ key: string }>;
+      for (const row of rows) found.add(row.key);
     }
     return found;
   }
