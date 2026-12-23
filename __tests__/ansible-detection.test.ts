@@ -653,3 +653,233 @@ describe('a root playbook beside many files under an ansible folder', () => {
     expect(detects(files)).toBe(false);
   });
 });
+
+// What a second review found misread, in the same way.
+
+const numbered = (count: number, path: (n: string) => string, content: string): ProjectFiles =>
+  Object.fromEntries(Array.from({ length: count }, (_, i) => [path(String(i).padStart(4, '0')), content]));
+
+/** CI steps kept in a folder named tasks/. */
+const CI_TASKS = '- name: Unit tests\n  image: golang\n  when: always\n';
+
+describe('ansible variable files in detection', () => {
+  it.each<[string, ProjectFiles]>([
+    ['host_vars/', numbered(400, (n) => `ansible/host_vars/h${n}.yml`, VARS)],
+    ['group_vars/', numbered(400, (n) => `ansible/group_vars/g${n}.yml`, VARS)],
+    ['vars/', numbered(400, (n) => `ansible/a/vars/v${n}.yml`, VARS)],
+  ])('400 files in %s neither hide a play nor stand for one', (_what, variables) => {
+    expect(detects(variables)).toBe(false);
+    expect(detects({ ...variables, 'ansible/playbooks/web.yml': PLAY, 'ansible/z/play/web.yml': PLAY })).toBe(true);
+    expect(detects({ ...variables, 'ansible/z/play/web.yml': PLAY })).toBe(true);
+  });
+});
+
+describe('ansible folders for tasks and for copied files, outside a role', () => {
+  readsAs([
+    ['tasks', 'tasks/templates/install.yml', TASKS],
+    ['tasks', 'playbooks/tasks/files/install.yml', TASKS],
+    ['handlers', 'handlers/templates/restart.yml', TASKS],
+    ['none', 'templates/tasks.yml', TASKS],
+    ['none', 'files/tasks/main.yml', TASKS],
+    ['none', 'templates/handlers/main.yml', TASKS],
+    ['none', 'roles/web/files/vars/main.yml', VARS],
+  ]);
+
+  it.each<[string, ProjectFiles]>([
+    ['variables a role copies', { 'roles/web/files/vars/main.yml': VARS }],
+    ['a copied ansible.cfg', { 'files/ansible.cfg': '[defaults]\n', 'files/notes.yml': PLAIN }],
+    ['a copied ansible.cfg above YAML', { 'app/templates/ansible.cfg': '[defaults]\n', 'app/templates/conf/notes.yml': PLAIN }],
+    ['a copied galaxy.yml', { 'files/galaxy.yml': 'namespace: acme\nname: web\nversion: 1.0.0\n' }],
+  ])('does not find a project by %s', (_what, files) => {
+    expect(detects(files)).toBe(false);
+  });
+});
+
+describe('ansible plays and lists of servers', () => {
+  const servers = [
+    '- name: db1\n  hosts: a.example.com\n  port: 5432\n  user: app\n  timeout: 30\n',
+    '- name: db1\n  hosts: a.example.com\n  port: 5432\n',
+    '- hosts: a.example.com\n  user: app\n',
+    '- { name: db1, hosts: a.example.com, timeout: 30 }\n',
+  ];
+  readsAs([
+    ...servers.map((text): Reading => ['none', 'servers.yml', text]),
+    ['playbook', 'site.yml', '- hosts: all\n'],
+    ['playbook', 'site.yml', '- name: x\n  hosts: web\n'],
+    ['playbook', 'site.yml', '- hosts: web\n  become: true\n'],
+    ['playbook', 'site.yml', '- hosts: all\n  user: deploy\n  roles: [web]\n'],
+    ['playbook', 'site.yml', '- hosts: all\n  port: 2222\n  timeout: 30\n  tasks: []\n'],
+  ]);
+
+  it.each(servers)('does not find a project by %j', (text) => {
+    expect(detects({ 'site.yml': text })).toBe(false);
+  });
+});
+
+describe('ansible roles kept as top-level folders', () => {
+  it.each<[string, ProjectFiles]>([
+    ['tasks', { 'nginx/tasks/main.yml': TASKS }],
+    ['handlers, in .yaml', { 'nginx/handlers/main.yaml': '- name: restart web\n  house_module: web\n  become: true\n' }],
+    ['meta', { 'nginx/meta/main.yml': ROLE_META }],
+  ])('finds a project by a role\'s %s', (_what, files) => {
+    expect(detects(files)).toBe(true);
+  });
+
+  it.each<[string, ProjectFiles]>([
+    ['CI steps', { 'build/tasks/main.yml': CI_TASKS }],
+    ['a task runner\'s mapping', { 'build/tasks/main.yml': "version: '3'\ntasks:\n  build:\n    cmds:\n      - make\n" }],
+    // These words are a module's and another tool's: enough in a folder for
+    // tasks of a project known to be Ansible's, not to make it one.
+    ['steps with a script', { 'build/tasks/main.yml': '- name: Build\n  script: make\n' }],
+    ['steps that wait', { 'build/tasks/main.yml': '- name: Database\n  wait_for: 30s\n' }],
+    ['metadata without galaxy_info', { 'build/meta/main.yml': 'title: Build\ndependencies: []\n' }],
+  ])('does not find one by %s', (_what, files) => {
+    expect(detects(files)).toBe(false);
+  });
+});
+
+describe('ansible modules named like another tool\'s keys', () => {
+  const METRICS = '- name: errors\n  group_by: host\n- name: latency\n  group_by: region\n';
+  const WAITS = '- name: database\n  wait_for: 30s\n';
+  readsAs([
+    ['none', 'monitoring/metrics.yml', METRICS],
+    ['none', 'monitoring/checks.yml', WAITS],
+    ['tasks', 'tasks/metrics.yml', METRICS],
+    ['tasks', 'tasks/checks.yml', WAITS],
+    ['handlers', 'handlers/checks.yml', WAITS],
+  ]);
+});
+
+describe('ansible keywords of older versions', () => {
+  readsAs([
+    ['tasks', 'roles/web/tasks/main.yml', '- name: Look\n  command: uptime\n  always_run: true\n'],
+    ['tasks', 'roles/web/tasks/main.yml', '- name: Look\n  command: uptime\n  su: true\n  su_user: root\n'],
+    ['playbook', 'site.yml', '- hosts: all\n  su: true\n  su_user: root\n  roles: [web]\n'],
+    // A key Ansible never had still makes it another tool's.
+    ['none', 'roles/web/tasks/main.yml', '- name: Look\n  command: uptime\n  image: golang\n'],
+    ['none', 'site.yml', '- hosts: all\n  image: golang\n  roles: [web]\n'],
+  ]);
+});
+
+describe('ansible items that merge another', () => {
+  const FULL = '- &base\n  name: First\n  command: uptime\n';
+  const MERGED = '- <<: *base\n  name: Second\n- <<: *base\n  name: Third\n';
+  readsAs([
+    ['tasks', 'roles/web/tasks/main.yml', FULL + MERGED],
+    ['tasks', 'tasks/look.yml', FULL + MERGED],
+    ['tasks', 'roles/web/tasks/main.yml', `${FULL}- { <<: *base, name: Second }\n`],
+    ['none', 'roles/web/tasks/main.yml', MERGED],
+    ['none', 'tasks/look.yml', MERGED],
+    // A module of its own makes the item a task; one that is no task still counts against.
+    ['tasks', 'roles/web/tasks/main.yml', '- <<: *base\n  command: uptime\n'],
+    ['none', 'tasks/test.yml', CI_TASKS + MERGED],
+  ]);
+});
+
+describe('an ansible.cfg above the YAML of its project', () => {
+  it('is found when all the YAML is in subfolders', () => {
+    expect(detects({ 'ansible/ansible.cfg': '[defaults]\n', 'ansible/inventory/hosts.yml': PLAIN })).toBe(true);
+    expect(detects({ 'infra/ansible.cfg': '[defaults]\n', 'infra/inventory/prod/hosts.yml': PLAIN })).toBe(true);
+  });
+
+  it('is not looked for where there is no YAML below', () => {
+    expect(detects({ 'vendor/tool/ansible.cfg': '[defaults]\n', 'vendor/other/notes.yml': PLAIN })).toBe(false);
+  });
+
+  /** The paths whose existence detection asks for. */
+  function probes(files: ProjectFiles): { detected: boolean; probed: string[] } {
+    const probed = new Set<string>();
+    const context = detectionContext(files);
+    const detected = ansibleResolver.detect({
+      ...context,
+      fileExists: (f) => {
+        probed.add(f);
+        return context.fileExists(f);
+      },
+    });
+    return { detected, probed: [...probed].sort() };
+  }
+
+  it('costs a bounded number of probes, however many folders there are', () => {
+    const among = (count: number) => probes(numbered(count, (n) => `config/g${n}/a/b/item.yml`, PLAIN)).probed.length;
+    const few = among(1_000);
+    expect(few).toBeLessThan(1_000);
+    expect(among(2_000)).toBeLessThanOrEqual(few);
+  });
+
+  it('is looked for in the same folders whichever file of a folder is listed first', () => {
+    // Every folder has a file named as playbooks often are, and one that is not.
+    const likely = Object.entries(numbered(300, (n) => `config/g${n}/deploy.yml`, PLAIN));
+    const plain = Object.entries(numbered(300, (n) => `config/g${n}/item.yml`, PLAIN));
+    const half = [...likely.slice(150), ...plain, ...likely.slice(0, 150)];
+    for (const cfg of [{}, { 'config/g0050/ansible.cfg': '[defaults]\n' }]) {
+      const outcomes = [[...likely, ...plain], [...plain, ...likely], half]
+        .map((files) => JSON.stringify(probes({ ...Object.fromEntries(files), ...cfg })));
+      expect(new Set(outcomes).size).toBe(1);
+    }
+  });
+});
+
+describe('ansible items in less common YAML', () => {
+  readsAs([
+    // One item over several lines, as JSON is written.
+    ['playbook', 'site.yml', '- {\n    "name": "Web",\n    "hosts":"all",\n    "roles":["web"]\n  }\n'],
+    ['playbook', 'site.yml', '- {"hosts":"all","roles":["web"]}\n'],
+    ['tasks', 'roles/web/tasks/main.yml', '- {\n    "name":"Say it",\n    "debug":{"msg":"a } b"}\n  }\n- {\n    "name":"Again",\n    "debug":{"msg":"c"}\n  }\n'],
+    ['none', 'roles/web/tasks/main.yml', '- {\n    "name":"Tests",\n    "image":"golang",\n    "debug":{"msg":"x"}\n  }\n'],
+    // The apostrophe opens no quote.
+    ['playbook', 'site.yml', "- { name: Don't stop, hosts: all, roles: [web] }\n"],
+    ['handlers', 'roles/web/handlers/main.yml', "- { name: restart the site's cache, service: { name: web } }\n"],
+    // An anchor alone on the dash's line.
+    ['playbook', 'site.yml', '- &web\n  hosts: all\n  roles: [web]\n'],
+    ['tasks', 'tasks/setup.yml', '- &first\n  name: Look\n  command: uptime\n'],
+  ]);
+});
+
+describe('ansible items that do one thing', () => {
+  readsAs([
+    // No module takes a list; CI steps do.
+    ['none', 'tasks/test.yml', '- name: Unit tests\n  script:\n    - make test\n'],
+    ['none', 'tasks/test.yml', '- name: Unit tests\n  script:\n  - make test\n'],
+    ['none', 'tasks/test.yml', '- name: Unit tests\n  script: [make test]\n'],
+    ['tasks', 'tasks/test.yml', '- name: Unit tests\n  script: test.sh\n'],
+    // An action or a block beside a module.
+    ['none', 'roles/web/tasks/main.yml', '- name: Two\n  action: copy src=a dest=b\n  command: uptime\n'],
+    ['none', 'roles/web/tasks/main.yml', '- name: Two\n  block:\n    - command: uptime\n  command: uptime\n'],
+    ['tasks', 'roles/web/tasks/main.yml', '- name: One\n  action: copy src=a dest=b\n'],
+    // Web servers listen too.
+    ['none', 'handlers/sites.yml', '- name: web\n  root: /srv/web\n  listen: 80\n'],
+    ['none', 'tasks/sites.yml', '- name: web\n  root: /srv/web\n  listen: 80\n'],
+    ['handlers', 'handlers/web.yml', '- name: restart web\n  service: name=web\n  listen: web changed\n'],
+  ]);
+});
+
+describe('ansible includes with longer names and templated paths', () => {
+  readsAs([
+    ['playbook', 'site.yml', '- ansible.builtin.include: web.yml\n'],
+    ['playbook', 'site.yml', '- include: "{{ env }}/web.yml"\n'],
+    ['playbook', 'site.yml', "- include: '{{ env }}.yml'\n- include: db.yml\n"],
+    ['tasks', 'tasks/all.yml', '- ansible.builtin.include: web.yml\n'],
+    ['none', 'site.yml', '- include: "{{ env }}"\n'],
+  ]);
+});
+
+describe('ansible detection that stops inside a word', () => {
+  // `tasks:count` is one key, and `tasks:` its first half; so is a value's
+  // first half another value.
+  it.each([
+    '- hosts: [a.example.com]\n  tasks:count: 1\n',
+    '- { hosts: [a.example.com], tasks:count: 1 }\n',
+    '- name: a\n  import_playbook:count: 1\n',
+    '- name: a\n  import_playbook: [web.yml]\n',
+    // Cut before its value, the key says nothing yet.
+    '- name: a\n  import_playbook:\n    - web.yml\n',
+  ])('does not take half a key or a value for a whole one: %j', (item) => {
+    const list = item.repeat(Math.ceil(1_000_000 / item.length));
+    const detectedAt: number[] = [];
+    for (let shift = 0; shift < item.length; shift++) {
+      if (detects({ 'site.yml': `#${'x'.repeat(shift)}\n${list}` })) detectedAt.push(shift);
+    }
+    expect(detectedAt).toEqual([]);
+  });
+});
