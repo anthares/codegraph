@@ -180,6 +180,12 @@ const MAX_CANDIDATES_DIRECTED = 12;
 const MAX_TOKENS = 16;
 const MAX_NAMED = 40;
 
+/** An Ansible name is looked for in this many of a query's first words, as a run of up to this many. */
+const MAX_PHRASE_WORDS = 100;
+const MAX_PHRASE_LENGTH = 8;
+/** Pasted text without spaces is no name. */
+const MAX_PHRASE_CHARS = 300;
+
 export interface FlowStep {
   node: Node;
   /** The edge INTO this node from the previous step; null on the first. */
@@ -277,6 +283,50 @@ export function flowTokens(query: string): string[] {
 }
 
 /**
+ * The Ansible names a query holds, in the order written, each with its nodes.
+ * `Install nginx package` or `web-tier` is no token above, so the runs of words
+ * are looked up as they stand. A longer name wins over one inside it. All are
+ * one bounded read, which a project without Ansible answers with one index seek.
+ */
+function ansiblePhrases(cg: CodeGraph, query: string): Map<string, Node[]> {
+  const words = query.trim().split(/\s+/, MAX_PHRASE_WORDS);
+  const runs = new Map<string, Array<{ from: number; to: number }>>();
+  for (let from = 0; from < words.length; from++) {
+    for (let to = from + 1; to <= Math.min(words.length, from + MAX_PHRASE_LENGTH); to++) {
+      const written = words.slice(from, to).join(' ');
+      if (written.length > MAX_PHRASE_CHARS) break;
+      // `restart nginx,` and `"restart nginx"` name it too.
+      for (const name of new Set([written, written.replace(/^["'`([]+|["'`)\],;:.?!]+$/g, '')])) {
+        // A token already, looked up with every language's names below.
+        if (name === '' || isQueryNameToken(name)) continue;
+        const at = runs.get(name);
+        if (at) at.push({ from, to });
+        else runs.set(name, [{ from, to }]);
+      }
+    }
+  }
+  const byName = new Map<string, Node[]>();
+  for (const node of cg.getAnsibleNodesNamed([...runs.keys()])) {
+    const same = byName.get(node.name);
+    if (same) same.push(node);
+    else byName.set(node.name, [node]);
+  }
+  const taken = new Set<number>();
+  const found: Array<{ from: number; name: string }> = [];
+  const longestFirst = [...byName.keys()]
+    .flatMap((name) => runs.get(name)!.map((run) => ({ ...run, name })))
+    .sort((a, b) => b.to - b.from - (a.to - a.from) || a.from - b.from);
+  for (const { from, to, name } of longestFirst) {
+    const own = Array.from({ length: to - from }, (_, i) => from + i);
+    if (own.some((i) => taken.has(i))) continue;
+    for (const i of own) taken.add(i);
+    found.push({ from, name });
+  }
+  found.sort((a, b) => a.from - b.from);
+  return new Map(found.slice(0, MAX_TOKENS).map(({ name }) => [name, byName.get(name)!]));
+}
+
+/**
  * Resolve a query's tokens to nodes, with the overload rules described in the
  * module header. No graph traversal happens here.
  */
@@ -295,6 +345,8 @@ export function resolveNamedTokens(
   const tokens = directed && opts.from && opts.to
     ? [...new Set([normalizeToken(opts.from), normalizeToken(opts.to)])]
     : flowTokens(query);
+  const phrases = directed ? new Map<string, Node[]>() : ansiblePhrases(cg, query);
+  tokens.push(...phrases.keys());
   out.tokens = tokens;
   if (tokens.length < 2) return out;
 
@@ -315,7 +367,7 @@ export function resolveNamedTokens(
     );
 
   for (const t of tokens) {
-    const hits = findAllSymbols(cg, t).nodes;
+    const hits = phrases.get(t) ?? findAllSymbols(cg, t).nodes;
     const cands = hits.filter((n) => FLOW_CALLABLE_KINDS.has(n.kind));
     out.tokenFamily.set(t, cands);
     // A qualified or otherwise-specific name (<=3 hits) keeps all of them.
@@ -338,7 +390,7 @@ export function resolveNamedTokens(
       t,
       kept.map((n) => n.id)
     );
-    const precise = isPreciseToken(t);
+    const precise = phrases.has(t) || isPreciseToken(t);
     for (const n of kept) {
       out.named.set(n.id, n);
       if (specific) out.uniqueNamedNodeIds.add(n.id);

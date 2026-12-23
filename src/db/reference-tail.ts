@@ -6,6 +6,8 @@
  * module references had ones of their own.
  */
 
+import { ansibleTargetName, isAnsibleRef } from '../resolution/frameworks/ansible/references';
+
 /**
  * Last segment of a (possibly dotted/qualified) reference name — the part a
  * new symbol's plain node name could match: 'util.greet' → 'greet',
@@ -36,8 +38,12 @@
  * of the node a file that appears later is given. Its dotted tail was the
  * extension, 'liquid'. A call's slashes are in its arguments, a comment or a
  * division, so only a `references` ref is read as a path.
+ *
+ * An Ansible reference waits for one node, whose name can hold anything
+ * (`Nginx: reload`): its tail is that whole name.
  */
 export function referenceNameTail(referenceName: string, referenceKind?: string): string {
+  if (isAnsibleRef(referenceName)) return ansibleTargetName(referenceName) ?? referenceName;
   if (referenceKind === 'imports' && referenceName.replace(/\/+$/, '').includes('/')) {
     const stem = pathStem(referenceName);
     if (stem) return stem;

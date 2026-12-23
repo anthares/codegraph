@@ -112,6 +112,8 @@ export interface ResolutionContext {
    * nodes adds no name. Optional: a context without it never answers.
    */
   isAbsentName?(name: string): boolean;
+  /** Ansible's nodes of this name, which every other lookup by name or kind leaves out. For Ansible's resolver only. */
+  getAnsibleNodesByName?(name: string): Node[];
   /** Get all nodes by qualified name */
   getNodesByQualifiedName(qualifiedName: string): Node[];
   /** Get all nodes of a kind */

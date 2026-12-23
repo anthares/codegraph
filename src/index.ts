@@ -1338,6 +1338,10 @@ export class CodeGraph {
         // pre-removal graph.)
         if (result.filesAdded > 0 || result.filesModified > 0 || result.filesRemoved > 0) {
           this.resolver.runPostExtract();
+          // That pass adds Ansible's roles, so the delta lacks them: what
+          // resolved to a farther role of the same name is resolved again.
+          const roles = this.resolver.addedAnsibleRoles;
+          if (roles.length > 0) result.definitionDelta = [...new Set([...(result.definitionDelta ?? []), ...roles])];
         }
 
         // A route that appeared, went away or was renamed changes what a
@@ -2747,6 +2751,11 @@ export class CodeGraph {
    */
   getNodesByName(name: string): Node[] {
     return this.queries.getNodesByName(name);
+  }
+
+  /** Ansible's nodes with exactly one of these names; a project without Ansible answers from one index seek. */
+  getAnsibleNodesNamed(names: string[]): Node[] {
+    return this.queries.getAnsibleNodesNamed(names);
   }
 
   /** Nodes whose name starts with `prefix` (index range scan, capped). */

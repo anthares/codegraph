@@ -77,6 +77,7 @@ import { stripCommentsForRegex } from './strip-comments';
 import { lexicalPathWithinRoot } from '../utils';
 import type { CrossFileNodes, ReExport } from './types';
 import { iterateWithoutObjectDataMembers, withoutObjectDataMembers } from './object-members';
+import { isAnsibleNode, iterateWithoutAnsibleNodes, withoutAnsibleNodes } from './frameworks/ansible/nodes';
 import { resurrectRefFromDroppedEdge } from './resurrect-ref';
 import { LRUCache } from './lru-cache';
 import { isTestPath } from '../search/query-utils';
@@ -87,6 +88,11 @@ import { nodesNamed } from './nodes-around';
 import { advanceKernelEpoch, advanceKernelGeneration, bindKernelContext, createKernelSession, endKernelSession, markKernelModuleFileSelf, releaseKernelViews, withRouteMode, type KernelSession } from './kernel-route';
 
 const NODE_BUILTINS = new Set(builtinModules);
+
+/** What a lookup by name or kind may find. Not Ansible's nodes: a role or handler is named in plain words, as code is. */
+function nameable(nodes: Node[]): Node[] {
+  return withoutAnsibleNodes(withoutObjectDataMembers(nodes));
+}
 
 /** Node kinds that can declare supertypes (extends/implements). */
 const SUPERTYPE_BEARING_KINDS = new Set<Node['kind']>([
@@ -488,6 +494,7 @@ export class ReferenceResolver {
   private importMappingCache: LRUCache<string, ImportMapping[]>;
   private reExportCache: LRUCache<string, ReExport[]>;
   private nameCache: LRUCache<string, Node[]>; // name → nodes cache
+  private ansibleNameCache: LRUCache<string, Node[]>; // name → Ansible's nodes, which nameCache leaves out
   private lowerNameCache: LRUCache<string, Node[]>; // lower(name) → nodes cache
   private qualifiedNameCache: LRUCache<string, Node[]>; // qualified_name → nodes cache
   private fileLinesCache: LRUCache<string, string[] | null>; // file → split lines cache
@@ -601,6 +608,7 @@ export class ReferenceResolver {
     this.importMappingCache = new LRUCache(limit);
     this.reExportCache = new LRUCache(limit);
     this.nameCache = new LRUCache(limit);
+    this.ansibleNameCache = new LRUCache(limit);
     this.lowerNameCache = new LRUCache(limit);
     this.qualifiedNameCache = new LRUCache(limit);
     // Split-lines arrays are heavier than content strings; refs arrive
@@ -675,6 +683,7 @@ export class ReferenceResolver {
    */
   runPostExtract(): number {
     let updated = 0;
+    this.addedAnsibleRoles = [];
     this.clearCaches();
     for (const fw of this.frameworks) {
       if (!fw.postExtract) continue;
@@ -703,6 +712,9 @@ export class ReferenceResolver {
     if (updated > 0) this.clearCaches();
     return updated;
   }
+
+  /** The names of the Ansible roles the last runPostExtract added, for a sync to rebind what a farther one had. */
+  addedAnsibleRoles: string[] = [];
 
   /**
    * Bring a framework's cross-file nodes in line with what it wants now:
@@ -740,6 +752,7 @@ export class ReferenceResolver {
     }
     if (added.length > 0) {
       this.queries.insertNodes(added);
+      for (const node of added) if (isAnsibleNode(node)) this.addedAnsibleRoles.push(node.name);
       const ids = new Set(added.map((n) => n.id));
       this.queries.insertUnresolvedRefsBatch(result.references.filter((r) => ids.has(r.fromNodeId)));
       changed += added.length;
@@ -797,6 +810,7 @@ export class ReferenceResolver {
 
     // Cache all distinct symbol names for fast pre-filtering (just strings, not full nodes)
     this.knownNames = new Set(this.queries.getAllNodeNames());
+    for (const name of this.queries.getNamesOnlyAnsibleHas()) this.knownNames.delete(name);
 
     this.cachesWarmed = true;
     // fileExists and isAbsentName answer from the sets now: what the native kernel kept goes.
@@ -822,6 +836,7 @@ export class ReferenceResolver {
       names.add(name);
       if ((++scanned & 8191) === 0) await onYield();
     }
+    for (const name of this.queries.getNamesOnlyAnsibleHas()) names.delete(name);
     this.knownNames = names;
 
     this.cachesWarmed = true;
@@ -873,6 +888,7 @@ export class ReferenceResolver {
     this.importMappingCache.clear();
     this.reExportCache.clear();
     this.nameCache.clear();
+    this.ansibleNameCache.clear();
     this.lowerNameCache.clear();
     this.qualifiedNameCache.clear();
     this.fileLinesCache.clear();
@@ -1113,13 +1129,22 @@ export class ReferenceResolver {
       getNodesByName: (name: string) => {
         const cached = this.nameCache.get(name);
         if (cached !== undefined) return cached;
-        const result = withoutObjectDataMembers(this.queries.getNodesByName(name));
+        const result = nameable(this.queries.getNodesByName(name));
         this.nameCache.set(name, result);
         return result;
       },
 
+      getAnsibleNodesByName: (name: string) => {
+        const cached = this.ansibleNameCache.get(name);
+        if (cached !== undefined) return cached;
+        const result = this.queries.getNodesByName(name).filter(isAnsibleNode);
+        this.ansibleNameCache.set(name, result);
+        return result;
+      },
+
       // The set warmCaches loads (`SELECT DISTINCT name FROM nodes`, the exact
-      // match getNodesByName makes); unloaded, no name is absent.
+      // match getNodesByName makes, less the names only Ansible has); unloaded,
+      // no name is absent.
       isAbsentName: (name: string) => this.knownNames !== null && !this.knownNames.has(name),
 
       getMethodMatches: (typeName: string, methodName: string, language: Language) => {
@@ -1128,7 +1153,7 @@ export class ReferenceResolver {
         if (cached !== undefined) return cached;
         let candidates = this.nameCache.get(methodName);
         if (candidates === undefined) {
-          candidates = withoutObjectDataMembers(this.queries.getNodesByName(methodName));
+          candidates = nameable(this.queries.getNodesByName(methodName));
           this.nameCache.set(methodName, candidates);
         }
         const want = `${typeName}::${methodName}`;
@@ -1186,7 +1211,7 @@ export class ReferenceResolver {
       getNodesByQualifiedName: (qualifiedName: string) => {
         const cached = this.qualifiedNameCache.get(qualifiedName);
         if (cached !== undefined) return cached;
-        const result = withoutObjectDataMembers(this.queries.getNodesByQualifiedNameExact(qualifiedName));
+        const result = nameable(this.queries.getNodesByQualifiedNameExact(qualifiedName));
         this.qualifiedNameCache.set(qualifiedName, result);
         return result;
       },
@@ -1194,7 +1219,7 @@ export class ReferenceResolver {
       getNodesByKind: (kind: Node['kind']) => {
         const cached = this.nodesByKindCache.get(kind);
         if (cached !== undefined) return cached;
-        const result = withoutObjectDataMembers(this.queries.getNodesByKind(kind));
+        const result = nameable(this.queries.getNodesByKind(kind));
         this.nodesByKindCache.set(kind, result);
         return result;
       },
@@ -1204,7 +1229,7 @@ export class ReferenceResolver {
       // O(nodes) memory (#1212). Per-ref resolvers keep the cached array
       // variant above.
       iterateNodesByKind: (kind: Node['kind']) =>
-        kind === 'field' ? iterateWithoutObjectDataMembers(this.queries.iterateNodesByKind(kind)) : this.queries.iterateNodesByKind(kind),
+        kind === 'field' ? iterateWithoutObjectDataMembers(this.queries.iterateNodesByKind(kind)) : iterateWithoutAnsibleNodes(this.queries.iterateNodesByKind(kind)),
 
       fileExists: (filePath: string) => {
         // Check pre-built known files set first (O(1))
@@ -1286,7 +1311,7 @@ export class ReferenceResolver {
       getNodesByLowerName: (lowerName: string) => {
         const cached = this.lowerNameCache.get(lowerName);
         if (cached !== undefined) return cached;
-        const result = withoutObjectDataMembers(this.queries.getNodesByLowerName(lowerName));
+        const result = nameable(this.queries.getNodesByLowerName(lowerName));
         this.lowerNameCache.set(lowerName, result);
         return result;
       },
@@ -4990,7 +5015,7 @@ export class ReferenceResolver {
         if (n) names.add(n.name);
       }
       for (const name of names) {
-        if (!withoutObjectDataMembers(this.queries.getNodesByName(name)).some((n) => !expressions.hiddenIds.has(n.id))) only.add(name);
+        if (!nameable(this.queries.getNodesByName(name)).some((n) => !expressions.hiddenIds.has(n.id))) only.add(name);
       }
     }
     this.classExpressionOnlyNameSet = only;

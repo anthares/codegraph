@@ -81,6 +81,42 @@ export function parseAnsibleRef(referenceName: string): AnsibleRef | null {
   return null;
 }
 
+/**
+ * The name of the node a reference waits for, or null when no builder here
+ * wrote it. A path waits for the file's entry, named after its stem, and a
+ * module for the Python file that would be it.
+ */
+export function ansibleTargetName(referenceName: string): string | null {
+  const ref = parseAnsibleRef(referenceName);
+  switch (ref?.kind) {
+    case 'role':
+      return lastSegment(ref.name);
+    case 'role-entry':
+      return fileStem(ref.file);
+    case 'include':
+    case 'playbook':
+      return fileStem(ref.path);
+    case 'notify': {
+      // `role : handler` names a handler of that role.
+      const colon = ref.name.indexOf(' : ');
+      return colon < 0 ? ref.name : ref.name.slice(colon + 3);
+    }
+    case 'module':
+      return `${ref.name.slice(ref.name.lastIndexOf('.') + 1)}.py`;
+    default:
+      return null;
+  }
+}
+
+function lastSegment(path: string): string {
+  const trimmed = path.replace(/\/$/, '');
+  return trimmed.slice(trimmed.lastIndexOf('/') + 1);
+}
+
+function fileStem(path: string): string {
+  return lastSegment(path).replace(/\.ya?ml$/, '');
+}
+
 function parseRoleEntry(text: string): AnsibleRef | null {
   const head = /^(tasks|handlers):(0|[1-9]\d{0,8}):/.exec(text);
   if (!head) return null;

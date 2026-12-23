@@ -23,6 +23,7 @@ import { isTestFile, kindBonus, nameMatchBonus, scorePathRelevance } from '../se
 import { parseQuery, boundedEditDistance, type ParsedQuery } from '../search/query-parser';
 import { isGeneratedFile } from '../extraction/generated-detection';
 import { splitIdentifierSegments } from '../search/identifier-segments';
+import { ANSIBLE_NODE_SQL, isAnsibleNode } from '../resolution/frameworks/ansible/nodes';
 import { isModuleKey, referenceNameTail, MEMBER_TAIL_SQL, MODULE_PARKED_SQL } from './reference-tail';
 import { OBJECT_DATA_MEMBER_SQL } from '../resolution/object-members';
 import { findListedMembers, findListedMembersHoldingTwo, listedMemberId, memberNameWords, parseListedMemberId, type ListedMember } from '../search/object-member-names';
@@ -1855,6 +1856,28 @@ export class QueryBuilder {
       );
     }
     return this.stmts.getNodesByName.all(name);
+  }
+
+  /** Ansible's nodes with exactly one of these names, in the order {@link getNodesByName} gives. */
+  getAnsibleNodesNamed(names: string[]): Node[] {
+    if (names.length === 0 || !this.db.prepare(`SELECT 1 FROM nodes WHERE ${ANSIBLE_NODE_SQL} LIMIT 1`).get()) return [];
+    const rows: NodeRow[] = [];
+    for (let i = 0; i < names.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = names.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      const found = this.db
+        .prepare(`SELECT * FROM nodes WHERE name IN (${chunk.map(() => '?').join(',')}) ORDER BY file_path, start_line, id`)
+        .iterate(...chunk) as Iterable<NodeRow>;
+      for (const row of found) if (isAnsibleNode(row)) rows.push(row);
+    }
+    return rows.map(rowToNode);
+  }
+
+  /** The names that Ansible's nodes have and no other node does. */
+  getNamesOnlyAnsibleHas(): string[] {
+    const rows = this.db.prepare(
+      `SELECT name FROM nodes WHERE name IN (SELECT name FROM nodes WHERE ${ANSIBLE_NODE_SQL}) GROUP BY name HAVING MIN(${ANSIBLE_NODE_SQL}) = 1`
+    ).all() as Array<{ name: string }>;
+    return rows.map((r) => r.name);
   }
 
   /**
