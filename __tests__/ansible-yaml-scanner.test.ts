@@ -1065,6 +1065,17 @@ describe('text that broke the scanner once', () => {
     expect(scanYaml(lines('a: 1', '? b', ': 2', 'c: 3')).unplacedLines).toEqual([2, 3, 4]);
   });
 
+  it('reads white space at the edge of a value as Ansible does', () => {
+    expect(read('a\n\tb')).toBe('a b');
+    expect(read('a: |\n  \t\n    x\n')).toEqual({ a: '\t\n  x\n' });
+  });
+
+  // Known limits: Ansible reads both.
+  it('refuses, though it is valid YAML, a value at the column of its key and a directive', () => {
+    expect(scanYaml(lines('a: 1', 'b:', '"x"', 'c: 3')).unplacedLines).toEqual([3, 4]);
+    expect(scanYaml(lines('%YAML 1.2', '---', 'a: 1')).unplacedLines).toEqual([1]);
+  });
+
   it('gives the anchor before a key to the key, and its column to the mapping', () => {
     const inItem = lines('- &x a: 1', '  b: 2');
     expect(read(inItem)).toEqual([{ a: '1', b: '2' }]);
