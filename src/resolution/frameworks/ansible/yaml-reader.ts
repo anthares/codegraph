@@ -2,43 +2,31 @@
  * The parser behind `scanYaml`: one pass down the lines of the text.
  *
  * A line of block YAML has one shape: dashes, then perhaps a key, then perhaps
- * a value, which may run on over the lines below. Such a line is read whole
- * before anything is added to the tree, so one that cannot be read leaves the
- * tree and the open collections as they were.
+ * a value, which may run on over the lines below. It is read whole, value and
+ * all, before anything is added to the tree. So when it cannot be read the tree
+ * holds what stands above it, and `refuse` skips to the next document marker.
  *
- * **What is refused.** What a refused line would have governed is refused with
- * it, so that no text is given to a key it does not belong to. `refuse` is the
- * one place that says what that is.
+ * Every line is read once, then, or twice when a quote or a bracket that is
+ * never closed read it first: the cost is in proportion to the text.
  *
  * Where YAML's rules and what Ansible accepts differ, this follows PyYAML,
  * which is what Ansible reads its files with.
- *
- * **Cost.** Only a quote, a bracket or a block scalar can read far ahead and
- * then fail, and the lines it read are then read again. If each could do so, a
- * file with one left open on every line would cost the square of its size. So
- * the first may read to the end of the document, and while the reader is still
- * within the lines it read (`rereadUntil`), another may read only the lines
- * indented under its own, which are refused with it. No line is read more than
- * a few times.
  */
 
 import {
   BLOCK_HEADER,
-  HIDDEN_BREAK,
   isDash,
   isKeyColon,
   isName,
   isQuote,
   isWhite,
   isWhiteOrEnd,
-  openingOf,
   plainStop,
   scanQuoted,
   startsPlain,
   trimmedEnd,
   wordEnd,
 } from './yaml-line';
-import type { Opening } from './yaml-line';
 import type { YamlEntry, YamlMapping, YamlNode, YamlRange, YamlScalar, YamlSequence } from './yaml-scanner';
 
 /** The text cut into lines, without their endings. */
@@ -46,6 +34,8 @@ export interface YamlText {
   lines: string[];
   /** Whether the last line has a line ending. */
   terminated: boolean;
+  /** 1 for each line, counted from 0, that must be refused whatever it holds. */
+  unreadable: Uint8Array;
 }
 
 export interface YamlReading {
@@ -53,7 +43,7 @@ export interface YamlReading {
   comments: YamlRange[];
   /** The place of each tag and anchor. */
   properties: YamlRange[];
-  /** 1 for each line, counted from 0, that was refused. */
+  /** 1 for each line, counted from 0, that was refused; blank ones are left out. */
   refused: Uint8Array;
 }
 
@@ -112,12 +102,6 @@ interface BlockLine {
   properties: Properties;
 }
 
-/** The lines that go with a refused one: those deeper than `indent` and, for a key, the items at it. */
-interface Governed {
-  opening: Opening;
-  indent: number;
-}
-
 /** A bracket that is open, and what was read since its last comma. */
 interface OpenFlow {
   node: YamlMapping | YamlSequence;
@@ -153,13 +137,6 @@ function bothOf(a: Properties, b: Properties): Properties | null {
   return { ...a, ...b };
 }
 
-/** Of two sets of governed lines, one of which always holds the other, the larger. */
-function wider(a: Governed, b: Governed): Governed {
-  if (a.opening === 'nothing' || b.opening === 'nothing') return a.opening === 'nothing' ? b : a;
-  if (a.indent === b.indent) return a.opening === 'key' ? a : b;
-  return a.indent < b.indent ? a : b;
-}
-
 export class YamlReader {
   private readonly lines: string[];
   /** 1 when a byte order mark stands before the first line. It is no indentation. */
@@ -174,7 +151,6 @@ export class YamlReader {
   private readonly documents: YamlNode[] = [];
   private readonly comments: YamlRange[] = [];
   private readonly properties: YamlRange[] = [];
-  /** The lines refused so far, and from the start those with a hidden break, which are never read. */
   private readonly refused: Uint8Array;
 
   /** Where the reader stands. A value leaves it just past its end. */
@@ -184,13 +160,6 @@ export class YamlReader {
   /** The document, then each block collection open in it, outermost first. */
   private open: Open[] = [];
   private root: YamlNode | null = null;
-
-  /** The last line that something which then failed has read. See the cost, above. */
-  private rereadUntil = -1;
-  /** The indentation of the line being read, whose value may go on over deeper ones. */
-  private under = 0;
-  /** Whether a quote, a bracket or a block scalar may read only those deeper lines. */
-  private confined = false;
 
   constructor(private readonly text: YamlText) {
     this.lines = text.lines;
@@ -207,21 +176,44 @@ export class YamlReader {
       while (isWhite(line, column)) column++;
       this.firsts[i] = column;
       this.ends[i] = trimmedEnd(line, column, line.length);
-      if (HIDDEN_BREAK.test(line)) this.refused[i] = 1;
     });
     this.startDocument();
   }
 
   read(): YamlReading {
     while (this.line < this.lines.length) {
-      this.column = this.firsts[this.line]!;
-      if (this.isBlank(this.line)) this.line++;
-      else if (this.isMarker(this.line)) this.readMarker();
-      else if (this.lines[this.line]![this.column] === '#' && !this.refused[this.line]) this.endLine();
-      else this.readBlockLine();
+      if (this.isBlank(this.line)) {
+        this.line++;
+        continue;
+      }
+      const { line } = this;
+      const comments = this.comments.length;
+      const properties = this.properties.length;
+      if (this.readLine()) continue;
+      // Nothing was added to the tree; what was noted on the way goes too.
+      this.comments.length = comments;
+      this.properties.length = properties;
+      this.line = line;
+      this.refuse();
     }
     this.endDocument();
     return { documents: this.documents, comments: this.comments, properties: this.properties, refused: this.refused };
+  }
+
+  /** Refuse this line and those after it, up to the next document marker. */
+  private refuse(): void {
+    do {
+      if (!this.isBlank(this.line)) this.refused[this.line] = 1;
+      this.line++;
+    } while (this.line < this.lines.length && !this.isMarker(this.line));
+  }
+
+  /** Read this line, and those its value runs on over. False when it cannot be read. */
+  private readLine(): boolean {
+    if (this.text.unreadable[this.line]) return false;
+    this.column = this.firsts[this.line]!;
+    if (this.isMarker(this.line)) return this.readMarker();
+    return this.lines[this.line]![this.column] === '#' ? this.endLine() : this.readBlockLine();
   }
 
   // --- Lines -----------------------------------------------------------------
@@ -241,14 +233,14 @@ export class YamlReader {
     return (text.startsWith('---', margin) || text.startsWith('...', margin)) && isWhiteOrEnd(text, margin + 3);
   }
 
-  /** Whether white space other than spaces indents a line. How deep it reaches is anyone's guess. */
+  /** Whether white space other than spaces indents a line. YAML forbids it, as how deep it reaches is unclear. */
   private isTabbed(line: number): boolean {
     return this.firsts[line]! > this.marginOf(line) + this.indents[line]!;
   }
 
-  /** Whether a line stands under one with this indentation. One that a tab indents always does. */
-  private isUnder(line: number, indent: number): boolean {
-    return this.indents[line]! > indent || this.isTabbed(line);
+  /** Whether a value may run on over a line. */
+  private mayRunOn(line: number): boolean {
+    return line < this.lines.length && !this.isMarker(line) && !this.text.unreadable[line];
   }
 
   /** The next line that is not blank, or the number of lines when there is none. */
@@ -281,7 +273,7 @@ export class YamlReader {
     this.column = end;
   }
 
-  // --- Documents and refused lines ---------------------------------------------
+  // --- Documents ---------------------------------------------------------------
 
   private startDocument(): void {
     this.root = null;
@@ -294,110 +286,18 @@ export class YamlReader {
   }
 
   /** Read a `---`, which may have a value after it, or a `...`, which may not. */
-  private readMarker(): void {
+  private readMarker(): boolean {
     this.endDocument();
     this.startDocument();
     const isEnd = this.lines[this.line]![this.column] === '.';
     this.column += 3;
-    this.attempt(() => {
-      if (isEnd) return this.endLine();
-      this.skipWhite();
-      const properties = this.readProperties(false);
-      if (!properties) return false;
-      const value = this.readInlineValue(-1, true);
-      if (value === undefined || !this.endLine()) return false;
-      this.give(value, properties);
-      return true;
-    });
-  }
-
-  private readBlockLine(): void {
-    this.attempt(() => {
-      if (this.isTabbed(this.line)) return false;
-      const indent = this.indents[this.line]!;
-      const place = this.placeFor(indent, isDash(this.lines[this.line]!, this.column));
-      const read = this.parseBlockLine(place, indent);
-      if (!place || !read || !this.endLine()) return false;
-      this.add(read, place);
-      return true;
-    });
-  }
-
-  /**
-   * Read from here on, and refuse the line if that fails. What was noted on the
-   * way is dropped, since the lines after the first are read again.
-   */
-  private attempt(read: () => boolean): void {
-    const { line, column } = this;
-    const comments = this.comments.length;
-    const properties = this.properties.length;
-    this.under = this.indents[line]!;
-    this.confined = line <= this.rereadUntil;
-    if (!this.refused[line] && read()) return;
-
-    this.comments.length = comments;
-    this.properties.length = properties;
-    this.rereadUntil = Math.max(this.rereadUntil, this.line);
-    this.line = line;
-    this.refuse(column);
-  }
-
-  /**
-   * Refuse this line, whose text starts at `from`, with all it governs:
-   *
-   * - when it is an item, everything indented under its dash. The item is there,
-   *   and holds nothing;
-   * - when it leaves a key, a block scalar, a quote or a bracket open, the lines
-   *   indented under it, and for a key the items beside it.
-   *
-   * Any other line governs nothing, and the next one is read as if it were not
-   * there.
-   */
-  private refuse(from: number): void {
-    const isItem = this.addRefusedItem(from);
-    let governed = this.governedBy(this.line, from);
-    if (isItem) governed = wider(governed, { opening: 'value', indent: this.indents[this.line]! });
-    this.refused[this.line] = 1;
-    for (this.line++; this.line < this.lines.length && !this.isMarker(this.line); this.line++) {
-      if (this.isBlank(this.line)) continue;
-      if (!this.isGoverned(this.line, governed)) return;
-      // These two may open something less deep than what they are under.
-      const isOdd = this.isTabbed(this.line) || this.refused[this.line];
-      if (isOdd) governed = wider(governed, this.governedBy(this.line, this.firsts[this.line]!));
-      this.refused[this.line] = 1;
-    }
-  }
-
-  /** What a line that is refused governs by what it leaves open. */
-  private governedBy(line: number, from: number): Governed {
-    const text = this.lines[line]!;
-    const indent = this.indents[line]!;
-    // The line is read as it seems, then as Ansible reads it: what follows a
-    // hidden break is a line of its own, with its own indentation.
-    const [first, ...rest] = text.slice(from).split(HIDDEN_BREAK);
-    let governed = wider({ opening: openingOf(text, from), indent }, { opening: openingOf(first!, 0), indent });
-    for (const part of rest) {
-      governed = wider(governed, { opening: openingOf(part, 0), indent: Math.min(indent, part.search(/[^ ]|$/)) });
-    }
-    // No item is taken to stand beside a key that a tab indents.
-    if (governed.opening === 'key' && this.isTabbed(line)) governed.opening = 'value';
-    return governed;
-  }
-
-  private isGoverned(line: number, { opening, indent }: Governed): boolean {
-    if (opening === 'nothing') return false;
-    const isBeside = opening === 'key' && this.indents[line] === indent && isDash(this.lines[line]!, this.firsts[line]!);
-    return isBeside || this.isUnder(line, indent);
-  }
-
-  /** Add an empty item for a refused line that starts with a dash, if one can stand there. */
-  private addRefusedItem(from: number): boolean {
-    const { line } = this;
-    const startsLine = from === this.firsts[line] && !this.isTabbed(line);
-    if (!startsLine || !isDash(this.lines[line]!, from)) return false;
-    const place = this.placeFor(this.indents[line]!, true);
-    if (!place || place.depth > MAX_BLOCK_DEPTH) return false;
-    this.add({ line, dashes: [from], key: null, indent: 0, value: null, properties: {} }, place);
+    if (isEnd) return this.endLine();
+    this.skipWhite();
+    const properties = this.readProperties(false);
+    if (!properties) return false;
+    const value = this.readInlineValue(-1);
+    if (value === undefined || !this.endLine()) return false;
+    this.give(value, properties);
     return true;
   }
 
@@ -422,49 +322,53 @@ export class YamlReader {
     return null;
   }
 
-  /** Read the dashes, the key and the value of a line, and add nothing. */
-  private parseBlockLine(place: Place | null, indent: number): BlockLine | null {
-    const text = this.lines[this.line]!;
-    const margin = this.marginOf(this.line);
-    const line = this.line;
-    const dashes: number[] = [];
-    let holder = place?.as === 'value' ? this.open[place.depth - 1]!.indent : indent;
-    let fits = place !== null;
+  private readBlockLine(): boolean {
+    if (this.isTabbed(this.line)) return false;
+    const place = this.placeFor(this.indents[this.line]!, isDash(this.lines[this.line]!, this.column));
+    const read = place && this.parseBlockLine(place);
+    if (!place || !read || !this.endLine()) return false;
+    this.add(read, place);
+    return true;
+  }
 
-    while (this.column < text.length && '-?:'.includes(text[this.column]!) && isWhiteOrEnd(text, this.column + 1)) {
-      // `? key` and `: value` on lines of their own are not supported.
-      if (text[this.column] !== '-') fits = false;
-      if (dashes.length === MAX_BLOCK_DEPTH) return null;
+  /** Read the dashes, the key and the value of a line, and add nothing. */
+  private parseBlockLine(place: Place): BlockLine | null {
+    const { line } = this;
+    const text = this.lines[line]!;
+    const margin = this.marginOf(line);
+    /** The indentation that a value running on over the lines below must exceed. */
+    let holder = this.open[place.depth - 1]!.indent;
+
+    const dashes: number[] = [];
+    while (isDash(text, this.column)) {
+      if (place.depth + dashes.length > MAX_BLOCK_DEPTH) return null;
       dashes.push(this.column);
       holder = this.column - margin;
       this.column++;
       this.skipWhite();
     }
 
-    const keyIndent = this.column - margin;
-    const properties = this.readProperties(false);
+    const indent = this.column - margin;
+    let properties = this.readProperties(false);
     if (!properties) return null;
     const start = this.readKeyOrQuoted();
     if (start === undefined) return null;
 
-    const hasKey = start !== null && this.takeKeyColon(start);
-    fits &&= hasKey || dashes.length > 0 || place!.as === 'value';
-    fits &&= place!.depth + dashes.length + (hasKey ? 1 : 0) <= MAX_BLOCK_DEPTH;
-    // Without a key or a dash, the properties join those written above.
-    const above = dashes.length || hasKey || !fits ? {} : this.open[place!.depth - 1]!.pending;
-    if (!bothOf(above, properties)) return null;
-
-    let ofValue = properties;
-    if (hasKey) {
-      Object.assign(start!, properties);
-      holder = keyIndent;
-      const afterColon = this.readProperties(false);
-      if (!afterColon) return null;
-      ofValue = afterColon;
+    if (!start || !this.takeKeyColon(start)) {
+      if (dashes.length === 0) {
+        // Only a value awaited from above stands on a line with neither dash nor key.
+        if (place.as !== 'value' || !bothOf(this.open[place.depth - 1]!.pending, properties)) return null;
+      }
+      const value = start ?? this.readInlineValue(holder);
+      return value === undefined ? null : { line, dashes, key: null, indent, value, properties };
     }
-    const value = (hasKey ? null : start) ?? this.readInlineValue(holder, fits);
-    if (value === undefined || !fits) return null;
-    return { line, dashes, key: hasKey ? start : null, indent: keyIndent, value, properties: ofValue };
+
+    if (place.depth + dashes.length > MAX_BLOCK_DEPTH) return null;
+    Object.assign(start, properties);
+    properties = this.readProperties(false);
+    if (!properties) return null;
+    const value = this.readInlineValue(indent);
+    return value === undefined ? null : { line, dashes, key: start, indent, value, properties };
   }
 
   /**
@@ -582,10 +486,10 @@ export class YamlReader {
 
   /**
    * Read a value that is not a block collection; `null` when nothing is left on
-   * the line. A plain one goes on over the lines deeper than `holder`, the
-   * indentation of what holds it, if it `runsOn`.
+   * the line. A plain one or a block scalar runs on over the lines deeper than
+   * `holder`, the indentation of what holds it.
    */
-  private readInlineValue(holder: number, runsOn: boolean): YamlNode | null | undefined {
+  private readInlineValue(holder: number): YamlNode | null | undefined {
     const text = this.lines[this.line]!;
     const first = text[this.column];
     if (first === undefined || first === '#') return null;
@@ -593,7 +497,7 @@ export class YamlReader {
     if (first === '[' || first === '{') return this.readFlow();
     if (first === '*') return this.readAlias(false);
     if (first === '|' || first === '>') return this.readBlockScalar(holder);
-    return startsPlain(text, this.column, false) ? this.readPlain(holder, runsOn) : undefined;
+    return startsPlain(text, this.column, false) ? this.readPlain(holder) : undefined;
   }
 
   private readAlias(inFlow: boolean): YamlNode | undefined {
@@ -603,18 +507,18 @@ export class YamlReader {
     return { kind: 'alias', range: rangeOf(this.line, from, this.line, this.column), name: word.slice(1) };
   }
 
-  private readPlain(holder: number, runsOn: boolean): YamlScalar {
+  private readPlain(holder: number): YamlScalar {
     const line = this.line;
     const column = this.column;
     const parts = [this.takePlain(column, plainStop(this.lines[line]!, column, false))];
-    while (runsOn && this.column === this.ends[this.line]) {
+    while (this.column === this.ends[this.line]) {
       const next = this.nextWritten(this.line);
-      if (next >= this.lines.length || this.isMarker(next) || this.refused[next] || this.indents[next]! <= holder) break;
+      if (!this.mayRunOn(next) || this.indents[next]! <= holder) break;
       const text = this.lines[next]!;
       const from = this.firsts[next]!;
       if (text[from] === '#' || this.isTabbed(next)) break;
       const stop = plainStop(text, from, false);
-      // A key cannot stand there, so the scalar ends and that line is refused.
+      // A key cannot stand there, so the scalar ends above it.
       if (text[stop] === ':') break;
       parts.push(foldedBreak(next - this.line - 1));
       this.line = next;
@@ -646,18 +550,12 @@ export class YamlReader {
         return scalar(style, parts.join(''), rangeOf(line, column, this.line, this.column));
       }
       const next = this.nextWritten(this.line);
-      if (!this.mayReadOn(next)) return undefined;
+      if (!this.mayRunOn(next)) return undefined;
       const blankLines = next - this.line - 1;
       if (!joined || blankLines > 0) parts.push(foldedBreak(blankLines));
       this.line = next;
       from = this.firsts[next]!;
     }
-  }
-
-  /** Whether an open quote or bracket may read this line. */
-  private mayReadOn(line: number): boolean {
-    if (line >= this.lines.length || this.isMarker(line) || this.refused[line]) return false;
-    return !this.confined || this.isUnder(line, this.under);
   }
 
   // --- Block scalars -----------------------------------------------------------
@@ -674,30 +572,27 @@ export class YamlReader {
       this.readComment();
     }
 
-    const given = /[1-9]/.exec(header);
-    const firstWritten = this.nextWritten(line);
+    // The indentation of the text is given from that of the holder, or is that
+    // of its first line, or of a blank one above it that is longer. It is never
+    // none, even at the top. The last two are PyYAML's ways.
     const least = Math.max(holder, 0);
+    const given = /[1-9]/.exec(header);
+    const first = this.nextWritten(line);
     let indent = least + Number(given?.[0] ?? 0);
-    if (!given) indent = firstWritten < this.lines.length ? this.indents[firstWritten]! : 0;
-    // The lines up to `end` belong to the scalar, blank ones after its text too.
-    let last = line;
-    let end = line + 1;
-    // Text with no indentation is never read, even at the top: PyYAML does not.
-    if (indent > (this.confined ? Math.max(least, this.under) : least)) {
-      for (; end < this.lines.length && !this.isMarker(end); end++) {
-        if (this.isBlank(end)) continue;
-        if (this.indents[end]! < indent) break;
-        if (this.refused[end]) {
-          this.line = end;
-          return undefined;
-        }
-        last = end;
-      }
+    if (!given && this.mayRunOn(first)) {
+      for (let i = line + 1; i <= first; i++) indent = Math.max(indent, this.indents[i]!);
     }
-    this.line = last;
-    if (last > line) this.column = this.lines[last]!.length;
+    if (indent <= least) indent = Infinity;
+    // The lines before `end` belong to the scalar, blank ones after its text too.
+    let end = line + 1;
+    for (; end < this.lines.length; end++) {
+      if (this.isBlank(end)) continue;
+      if (!this.mayRunOn(end) || this.indents[end]! < indent) break;
+      this.line = end;
+      this.column = this.lines[end]!.length;
+    }
     const text = this.blockText(line + 1, end, indent, header);
-    const range = rangeOf(line, column, last, last > line ? this.column : headerEnd);
+    const range = rangeOf(line, column, this.line, this.line > line ? this.column : headerEnd);
     return scalar(header[0] === '|' ? 'literal' : 'folded', text, range);
   }
 
@@ -730,42 +625,35 @@ export class YamlReader {
 
   // --- Flow collections ----------------------------------------------------------
 
-  /**
-   * Read what is in brackets, over as many lines as it takes. One with
-   * something wrong in it is still read to its close if that is on the same
-   * line: then the line is all it costs.
-   */
+  /** Read what is in brackets, over as many lines as it takes. */
   private readFlow(): YamlNode | undefined {
-    const line = this.line;
     const open: OpenFlow[] = [];
-    let wrong = false;
     for (;;) {
       this.skipWhite();
-      const text = this.lines[this.line]!;
-      const char = text[this.column];
+      const char = this.lines[this.line]![this.column];
+      const holder = open[open.length - 1];
       if (char === undefined) {
-        if (wrong || !this.readFlowOn(line)) return undefined;
+        const next = this.nextWritten(this.line);
+        if (!this.mayRunOn(next)) return undefined;
+        this.line = next;
+        this.column = 0;
       } else if (char === '#') {
         this.readComment();
       } else if (char === '[' || char === '{') {
         if (open.length === MAX_FLOW_DEPTH) return undefined;
         open.push(this.openFlow(char));
       } else if (char === ']' || char === '}') {
-        const closed = open.pop()!;
-        if ((closed.node.kind === 'sequence') !== (char === ']')) return undefined;
-        if (!isEmpty(closed) && !finishPiece(closed)) wrong = true;
+        const { node } = holder!;
+        if ((node.kind === 'sequence') !== (char === ']')) return undefined;
+        if (!isEmpty(holder!) && !finishPiece(holder!)) return undefined;
         this.column++;
-        closed.node.range.endLine = this.line + 1;
-        closed.node.range.endColumn = this.column;
-        const holder = open[open.length - 1];
-        if (!holder) return wrong ? undefined : closed.node;
-        if (!setValue(holder, closed.node)) wrong = true;
-      } else if (isQuote(text, this.column)) {
-        const quoted = this.readQuoted();
-        if (!quoted) return undefined;
-        if (!setValue(open[open.length - 1]!, quoted)) wrong = true;
-      } else if (!this.readFlowPiece(open[open.length - 1]!)) {
-        wrong = true;
+        node.range.endLine = this.line + 1;
+        node.range.endColumn = this.column;
+        open.pop();
+        if (open.length === 0) return node;
+        if (!setValue(open[open.length - 1]!, node)) return undefined;
+      } else if (!this.readFlowPiece(holder!)) {
+        return undefined;
       }
     }
   }
@@ -778,22 +666,7 @@ export class YamlReader {
     return { node, key: null, value: null, properties: {} };
   }
 
-  /**
-   * Go to the next line inside brackets that `first` opened. When confined, one
-   * that is not deeper may only be the last, with the closing bracket.
-   */
-  private readFlowOn(first: number): boolean {
-    const next = this.nextWritten(this.line);
-    if (!this.mayReadOn(next)) {
-      if (next >= this.lines.length || this.isMarker(next) || this.refused[next] || !']}'.includes(this.lines[next]![this.firsts[next]!]!)) return false;
-    }
-    if (this.confined && this.line > first && !this.isUnder(this.line, this.under)) return false;
-    this.line = next;
-    this.column = this.firsts[next]!;
-    return true;
-  }
-
-  /** Read a comma, a colon, a plain scalar, an alias, a tag or an anchor. Whatever it is, some of the line is read. */
+  /** Read a comma, a colon, a scalar, an alias, a tag or an anchor. */
   private readFlowPiece(holder: OpenFlow): boolean {
     const text = this.lines[this.line]!;
     const char = text[this.column]!;
@@ -812,12 +685,11 @@ export class YamlReader {
       if (both) holder.properties = both;
       return both !== null;
     }
-    if (char === '*') {
-      const alias = this.readAlias(true);
-      return alias !== undefined && setValue(holder, alias);
-    }
-    const isPlain = startsPlain(text, this.column, true);
-    return setValue(holder, this.readFlowPlain()) && isPlain;
+    let value: YamlNode | undefined;
+    if (isQuote(text, this.column)) value = this.readQuoted();
+    else if (char === '*') value = this.readAlias(true);
+    else if (startsPlain(text, this.column, true)) value = this.readFlowPlain();
+    return value !== undefined && setValue(holder, value);
   }
 
   private readFlowPlain(): YamlScalar {
@@ -826,7 +698,7 @@ export class YamlReader {
     const parts = [this.takePlain(column, plainStop(this.lines[line]!, column, true))];
     while (this.column === this.ends[this.line]) {
       const next = this.nextWritten(this.line);
-      if (!this.mayReadOn(next)) break;
+      if (!this.mayRunOn(next)) break;
       const text = this.lines[next]!;
       const from = this.firsts[next]!;
       const stop = plainStop(text, from, true);

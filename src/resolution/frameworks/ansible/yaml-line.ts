@@ -1,7 +1,7 @@
 /**
- * What one line of YAML says by itself, whatever stands around it: where a
- * scalar on it stops, and what it opens for the lines below. Nothing here
- * keeps any state, and each function reads the line at most once.
+ * What can be said of one line of YAML by itself: what stands at a column, and
+ * where a scalar stops. Nothing here keeps any state, and each function reads
+ * the line at most once.
  */
 
 const FLOW_MARKS = ',[]{}';
@@ -54,7 +54,7 @@ export function plainStop(text: string, from: number, inFlow: boolean): number {
   return column;
 }
 
-/** Where a word stops: at white space or, in brackets, at one of their marks. */
+/** Where a tag, an anchor or an alias stops: at white space or, in brackets, at one of their marks. */
 export function wordEnd(text: string, from: number, inFlow: boolean): number {
   let column = from;
   while (!isWhiteOrEnd(text, column) && !(inFlow && isFlowMark(text, column))) column++;
@@ -88,88 +88,4 @@ export function scanQuoted(text: string, from: number, quote: string): { close: 
     solid = column + 1;
   }
   return { close: -1, solid, joined: false };
-}
-
-/**
- * What a line leaves open at its end: nothing, a value that the lines indented
- * under it are part of, or a key, whose value may also be items beside it.
- */
-export type Opening = 'nothing' | 'value' | 'key';
-
-/**
- * What a line opens, read from its text alone from `from` on. The reader stops
- * at the first thing it cannot read; this goes on to the end of the line, so
- * that what is opened after that point is seen too.
- */
-export function openingOf(text: string, from: number): Opening {
-  // Items beside a line that starts with a dash belong with it, not under it.
-  const ofKey: Opening = isDash(text, from) ? 'value' : 'key';
-  let opening: Opening = 'nothing';
-  let column = from;
-  for (;;) {
-    while (isWhite(text, column)) column++;
-    const char = text[column];
-    if (char === undefined || char === '#') return opening;
-    if ('-?:'.includes(char) && isWhiteOrEnd(text, column + 1)) {
-      opening = 'value';
-      column++;
-      continue;
-    }
-    if (char === '!' || char === '&') {
-      const end = wordEnd(text, column, false);
-      if (/["']/.test(text.slice(column, end))) return 'value';
-      // `&name:` is refused as an anchor, but was meant as a key.
-      if (text[end - 1] === ':') opening = ofKey;
-      column = end;
-      continue;
-    }
-    if (char === '|' || char === '>') return 'value';
-    if (isQuote(text, column) || char === '[' || char === '{') {
-      column = isQuote(text, column) ? scanQuoted(text, column + 1, char).close + 1 : bracketEnd(text, column);
-      if (column === 0) return 'value';
-    }
-    column = plainStop(text, column, false);
-    if (text[column] !== ':') return endsWithHeader(text, from, column) ? 'value' : 'nothing';
-    opening = ofKey;
-    column++;
-  }
-}
-
-/**
- * Whether the last word before `end` is the header of a block scalar. In a line
- * that can be read it would be text, but one that is refused may have been
- * meant otherwise: `{{ name }} |`.
- */
-function endsWithHeader(text: string, from: number, end: number): boolean {
-  const last = trimmedEnd(text, from, end);
-  let start = last;
-  while (start > from && !isWhite(text, start - 1)) start--;
-  return BLOCK_HEADER.test(text.slice(start, last));
-}
-
-/** Just past the bracket that closes the one here, or 0 when none on the line does. */
-function bracketEnd(text: string, from: number): number {
-  const closers: string[] = [];
-  let column = from;
-  while (column < text.length) {
-    const char = text[column]!;
-    if (char === '#') return 0;
-    if (char === '[' || char === '{') {
-      closers.push(char === '[' ? ']' : '}');
-    } else if (char === ']' || char === '}') {
-      if (closers.pop() !== char) return 0;
-      if (closers.length === 0) return column + 1;
-    } else if (isQuote(text, column)) {
-      column = scanQuoted(text, column + 1, char).close;
-      if (column < 0) return 0;
-    } else if ('!&*'.includes(char)) {
-      column = wordEnd(text, column, true);
-      continue;
-    } else if (!isWhite(text, column) && char !== ',' && char !== ':') {
-      column = plainStop(text, column, true);
-      continue;
-    }
-    column++;
-  }
-  return 0;
 }

@@ -14,6 +14,7 @@
  * made by `unplacedLines`: that is checked here, on what it returns.
  */
 
+import { HIDDEN_BREAK } from './yaml-line';
 import { YamlReader } from './yaml-reader';
 
 /**
@@ -152,21 +153,31 @@ export function scanYaml(content: string): YamlScan {
     if (line.endsWith('\r') && (terminated || i < lines.length - 1)) lines[i] = line.slice(0, -1);
   }
 
-  const { documents, comments, properties, refused } = new YamlReader({ lines, terminated }).read();
-  const shown = [...comments, ...properties];
-  for (const document of documents) collectScalars(document, shown);
+  const unreadable = Uint8Array.from(lines, (line) => (HIDDEN_BREAK.test(line) ? 1 : 0));
 
-  // The promise of `unplacedLines`, kept whatever the reader did: every
-  // character that nothing accounts for costs its line.
-  const accounted = new Uint8Array(content.length);
-  for (const { line, column, endLine, endColumn } of shown) {
-    accounted.fill(1, offsets[line - 1]! + column, offsets[endLine - 1]! + endColumn);
+  // The promise of `unplacedLines` is checked, not trusted. No text is known
+  // that breaks it; if one does, the lines at fault are declared unreadable and
+  // the text is read again, so that the tree and the comments stop there too.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const { documents, comments, properties, refused } = new YamlReader({ lines, terminated, unreadable }).read();
+    const shown = [...comments, ...properties];
+    for (const document of documents) collectScalars(document, shown);
+    const accounted = new Uint8Array(content.length);
+    for (const { line, column, endLine, endColumn } of shown) {
+      accounted.fill(1, offsets[line - 1]! + column, offsets[endLine - 1]! + endColumn);
+    }
+    const unplacedLines: number[] = [];
+    let isKept = true;
+    lines.forEach((text, i) => {
+      if (refused[i]) unplacedLines.push(i + 1);
+      else if (hasStray(text, accounted, offsets[i]!)) {
+        unreadable[i] = 1;
+        isKept = false;
+      }
+    });
+    if (isKept) return { documents, comments, unplacedLines };
   }
-  const unplacedLines: number[] = [];
-  lines.forEach((text, i) => {
-    if (refused[i] || hasStray(text, accounted, offsets[i]!)) unplacedLines.push(i + 1);
-  });
-  return { documents, comments, unplacedLines };
+  return { documents: [], comments: [], unplacedLines: lines.map((_, i) => i + 1) };
 }
 
 /** What may stand between values: white space, a byte order mark, and the marks of YAML's structure. */
