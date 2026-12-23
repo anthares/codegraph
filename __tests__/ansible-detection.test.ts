@@ -892,3 +892,31 @@ describe('roles kept in a folder of any name', () => {
     expect(detects({ 'ci/build/tasks/main.yml': '- name: compile\n  image: golang\n  script: make\n' })).toBe(false);
   });
 });
+
+describe('rules that came with the second review', () => {
+  it('a merge key is no second sign for a dotted name', () => {
+    expect(classify('config/settings.yml', '- <<: *base\n  spring.datasource.url: x\n')).toBe('none');
+    expect(classify('config/deploy.yml', '- name: Deploy\n  acme.web.deploy:\n    port: 80\n')).toBe('tasks');
+  });
+
+  it.each(['connection: local', 'environment: { A: b }', 'order: sorted', 'serial: 1', 'strategy: free', 'tags: [web]', 'throttle: 2'])(
+    'one host with only "%s" is no play, and is one with tasks', (line) => {
+      expect(classify('servers.yml', `- hosts: web\n  ${line}\n`)).toBe('none');
+      expect(classify('servers.yml', `- hosts: web\n  ${line}\n  tasks: []\n`)).toBe('playbook');
+    });
+
+  it('takes the other keywords Ansible has removed', () => {
+    expect(classify('site.yml', '- hosts: all\n  accelerate: true\n  sudo_pass: dummy\n  tasks: []\n')).toBe('playbook');
+    expect(classify('roles/web/tasks/main.yml', '- name: Check\n  command: "true"\n  only_if: is_set\n')).toBe('tasks');
+  });
+
+  it('takes a root ansible.cfg at its word when all the YAML is copied content', () => {
+    expect(detects({ 'ansible.cfg': '[defaults]\n', 'templates/app.yml': PLAIN })).toBe(true);
+    expect(detects({ 'templates/app.yml': PLAIN })).toBe(false);
+  });
+
+  it('wants galaxy_info in a root meta/main.yml, since other tools list dependencies', () => {
+    expect(detects({ 'meta/main.yml': 'dependencies:\n  - common\n' })).toBe(false);
+    expect(detects({ 'meta/main.yml': ROLE_META })).toBe(true);
+  });
+});
