@@ -1154,3 +1154,49 @@ describe('a file read through the YAML scanner', () => {
     expect(readAnsibleFile('site.yml', PLAIN)).toBeNull();
   });
 });
+
+describe('a file that is read in part', () => {
+  const BAD = '  ] x\n';
+
+  readsAs([
+    // The next marker ends a document, whether or not anything after it can be read.
+    ['playbook', 'site.yml', `- hosts: all\n  become: true\n---\n${BAD}`],
+    ['playbook', 'site.yml', '- hosts: all\n  become: true\n---\n'],
+    ['tasks', 'roles/web/tasks/main.yml', `- name: Look\n  command: uptime\n---\n${BAD}`],
+    // In a role, what was read of its one task is enough.
+    ['tasks', 'roles/web/tasks/main.yml', '- name: Set\n  set_fact:\n    ? a\n    : b\n'],
+    ['handlers', 'roles/web/handlers/main.yml', `- name: Restart\n  service:\n${BAD}`],
+    ['none', 'roles/web/tasks/main.yml', `- name: Look\n${BAD}`],
+    // A template between its two keys hides no Kubernetes manifest.
+    ['none', 'charts/defaults/deploy.yaml', 'apiVersion: apps/v1\n{{- if .Values.x }}\nkind: Deployment\n{{- end }}\n'],
+    ['none', 'charts/defaults/deploy.yaml', 'kind: Deployment\n{{- if .Values.x }}\napiVersion: apps/v1\n{{- end }}\n'],
+    ['vars', 'group_vars/all.yml', 'kind: small\napp_port: 80\n'],
+    ['vars', 'group_vars/all.yml', `app_port: 80\n${BAD}`],
+    // Includes alone make a playbook only when they are all there is.
+    ['none', 'ci/matrix.yml', `- include: common.yml\n- image: golang\n${BAD}`],
+    ['none', 'ci/matrix.yml', `- include: common.yml\n${BAD}`],
+  ]);
+
+  // Known limits: Ansible reads these.
+  it('is missed when a play says too little before a form the scanner refuses', () => {
+    expect(classify('site.yml', '- hosts: all\n  environment:\n    ? A\n    : b\n  tasks: []\n')).toBe('none');
+  });
+
+  it('is missed by detection when its only play is in braces and longer than what is read', () => {
+    const tasks = Array.from({ length: 3000 }, (_, i) => `{"name": "Task ${i}", "command": "true"}`).join(',\n');
+    const content = `- {"hosts": "all", "tasks": [\n${tasks}\n]}\n`;
+    expect(content.length).toBeGreaterThan(64 * 1024);
+    expect(detects({ 'site.yml': content })).toBe(false);
+    expect(classify('site.yml', content)).toBe('playbook');
+  });
+});
+
+describe('modules named by words of ordinary data', () => {
+  it.each<[string, string]>([
+    ['a mapping of arguments', '- name: Enable site\n  file:\n    src: a\n    state: link\n  notify: restart nginx\n'],
+    ['arguments on one line', '- name: Restart\n  service: name=nginx state=restarted\n  notify: reload\n'],
+  ])('are certain evidence with %s', (_what, content) => {
+    expect(detects({ 'nginx/tasks/main.yml': content })).toBe(true);
+    expect(classify('deploy-steps.yml', content)).toBe('tasks');
+  });
+});
