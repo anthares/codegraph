@@ -920,3 +920,145 @@ describe('rules that came with the second review', () => {
     expect(detects({ 'meta/main.yml': ROLE_META })).toBe(true);
   });
 });
+
+// What a third review found misread.
+
+describe('ansible items with a key no Ansible key looks like', () => {
+  const KEYS = ['tls/secret', 'secret name', '$ref', '@type', 'clé'];
+
+  it.each(KEYS)('"%s" makes the item another tool\'s', (key) => {
+    const servers = [
+      `- name: eu\n  hosts: a.example.com\n  ${key}: x\n`,
+      `- { name: eu, hosts: a.example.com, ${key}: x }\n`,
+    ];
+    for (const text of servers) {
+      expect(classify('servers.yml', text), text).toBe('none');
+      expect(detects({ 'site.yml': text }), text).toBe(false);
+    }
+    expect(classify('roles/web/tasks/main.yml', `- name: Look\n  command: uptime\n  ${key}: x\n`)).toBe('none');
+  });
+
+  // The same words where they are no key of the item.
+  readsAs([
+    ['playbook', 'site.yml', '- name: eu\n  # tls/secret: x\n  hosts: web\n'],
+    ['playbook', 'site.yml', '- name: eu\n    tls/secret: x\n  hosts: web\n'],
+    ['playbook', 'site.yml', '- name: "eu\n  tls/secret: x"\n  hosts: web\n'],
+    ['playbook', 'site.yml', '- hosts: web\n  vars:\n    tls/secret: x\n'],
+    ['playbook', 'site.yml', '- { hosts: web, vars: { tls/secret: x } }\n'],
+  ]);
+});
+
+describe('ansible includes and what is beside their path', () => {
+  readsAs([
+    // Quotes inside a quoted path.
+    ['playbook', 'site.yml', `- include: "{{ env | default('prod') }}/web.yml"\n`],
+    ['playbook', 'site.yml', `- include: '{{ env | default("prod") }}/web.yml'\n`],
+    ['playbook', 'site.yml', '- include: "{{ env | default(\\"prod\\") }}/web.yml"\n'],
+    ['playbook', 'site.yml', "- include: '{{ env | default(''prod'') }}/web.yml'\n"],
+    ['none', 'site.yml', `- include: "{{ env | default('web.yml') }}"\n`],
+    ['none', 'site.yml', `- include: "{{ env | default('prod') }}/web"\n`],
+    // A comment, or the next value, is not the path.
+    ['none', 'matrix.yml', '- include: ubuntu-latest  # see ci.yml\n'],
+    ['none', 'matrix.yml', '- { include: ubuntu, name: ci.yml }\n'],
+    ['none', 'matrix.yml', '- include: "ubuntu"  # see "ci.yml"\n'],
+    ['playbook', 'site.yml', '- include: web.yml  # the site\n'],
+    ['playbook', 'site.yml', '- { include: web.yml, name: Web }\n'],
+    ['playbook', 'site.yml', '- include: web.yml tags=web\n'],
+  ]);
+});
+
+describe('ansible detection by a file called galaxy.yml', () => {
+  it.each(['galaxy.yml', 'playbooks/galaxy.yaml'])('finds the play in %s', (file) => {
+    expect(detects({ [file]: PLAY })).toBe(true);
+  });
+
+  it('still finds a collection, and not a Galaxy server', () => {
+    expect(detects({ 'galaxy.yml': 'namespace: acme\nname: web\n' })).toBe(true);
+    expect(detects({ 'collections/web/galaxy.yml': 'namespace: acme\nname: web\n' })).toBe(true);
+    expect(detects({ 'galaxy.yml': 'gravity:\n  port: 8080\ngalaxy:\n  brand: example\n' })).toBe(false);
+  });
+});
+
+describe('ansible detection and the files at the root', () => {
+  it('finds a play in a root file of any name behind 200 nested deploy.yml files', () => {
+    const services = numbered(200, (n) => `services/s${n}/deploy.yml`, PLAIN);
+    expect(detects({ ...services, 'web.yml': PLAY })).toBe(true);
+    expect(detects(services)).toBe(false);
+  });
+
+  it.each(['infra/ansible/web.yml', 'infra/playbooks/web.yml'])('finds %s behind 400 root files', (file) => {
+    const root = numbered(400, (n) => `a${n}.yml`, PLAIN);
+    expect(detects({ ...root, [file]: PLAY })).toBe(true);
+    expect(detects(root)).toBe(false);
+  });
+});
+
+describe('ansible values that go on in the column of their key', () => {
+  readsAs([
+    ['playbook', 'site.yml', '- hosts: all\n  vars: {\n  app_port: 80,\n  }\n  roles: [web]\n'],
+    ['playbook', 'site.yml', '- hosts: all\n  vars: {\n  note: "a } b",\n  app_port: 80\n  }\n  roles: [web]\n'],
+    ['playbook', 'site.yml', '- hosts: all\n  roles: [\n  role: web,\n  role: db\n  ]\n'],
+    ['playbook', 'site.yml', '- name: "Web\n  servers: all"\n  hosts: all\n  roles: [web]\n'],
+    ['playbook', 'site.yml', "- name: 'Web''s\n  servers: all'\n  hosts: all\n  roles: [web]\n"],
+    ['tasks', 'roles/web/tasks/main.yml', '- name: Set\n  set_fact: {\n  app_port: 80,\n  app_name: web\n  }\n'],
+    // What follows the value is a key again.
+    ['none', 'site.yml', '- hosts: all\n  vars: {\n  app_port: 80\n  }\n  image: golang\n  roles: [web]\n'],
+    // A quote inside a word opens nothing.
+    ['none', 'site.yml', "- name: The site's servers\n  hosts: all\n  image: golang\n  roles: [web]\n"],
+  ]);
+
+  it('are not read as keys where detection stops inside them', () => {
+    const item = '- hosts: [a.example.com]\n  vars: {\n  tasks: x,\n  }\n  secretName: x\n';
+    const list = item.repeat(Math.ceil(1_000_000 / item.length));
+    const detectedAt: number[] = [];
+    for (let shift = 0; shift < item.length; shift++) {
+      if (detects({ 'site.yml': `#${'x'.repeat(shift)}\n${list}` })) detectedAt.push(shift);
+    }
+    expect(detectedAt).toEqual([]);
+  });
+
+  // Looking for the end of each from its start would take minutes.
+  it.each<[string, string]>([
+    ['{', '- a: {\n'],
+    ['[', '- a: [\n'],
+    ['{ in one item', '  a: {\n'],
+    ['a list item', '- {\n'],
+  ])('cost little and do not throw when they never close: %s', (_what, line) => {
+    const text = `- name: x\n${line.repeat(40_000)}`;
+    const start = performance.now();
+    expect(() => classify('site.yml', text)).not.toThrow();
+    expect(performance.now() - start).toBeLessThan(2_000);
+  });
+});
+
+describe('ansible modules beside a keyword only a task has', () => {
+  const CERTAIN: Array<[string, string]> = [
+    ['template and notify', '- name: Write the site\n  template:\n    src: a.j2\n    dest: /etc/a\n  notify: restart web\n'],
+    ['copy and loop', '- name: Copy them\n  copy:\n    src: "{{ item }}"\n    dest: /etc\n  loop: [a, b]\n'],
+    ['command and no_log', '- name: Log in\n  command: login\n  no_log: true\n'],
+  ];
+  it.each(CERTAIN)('are certain evidence: %s', (_what, text) => {
+    expect(detects({ 'nginx/tasks/main.yml': text })).toBe(true);
+    expect(detects({ 'nginx/handlers/main.yml': text })).toBe(true);
+    expect(classify('deploy-steps.yml', text)).toBe('tasks');
+  });
+
+  it.each<[string, string]>([
+    ['script with name and when', '- name: Build\n  script: make\n  when: always\n'],
+    ['wait_for with name and when', '- name: Database\n  wait_for: 30s\n  when: always\n'],
+    ['the two in different items', '- name: Build\n  script: make\n- name: Each\n  house_step: x\n  loop: a\n'],
+  ])('are not, when it is %s', (_what, text) => {
+    expect(detects({ 'build/tasks/main.yml': text })).toBe(false);
+    expect(classify('build-steps.yml', text)).toBe('none');
+  });
+});
+
+describe('known limits of ansible file classification', () => {
+  // `roles/<group>/templates/tasks/x.yml` and a template kept in
+  // `roles/<role>/templates/tasks/x.yml` are one path. Only a `main` file is
+  // taken for the role's: Ansible loads it by that name.
+  it.each(['templates', 'files'])('limit: of a grouped role named %s, only the main task file is read', (role) => {
+    expect(classify(`roles/common/${role}/tasks/main.yml`, TASKS)).toBe('tasks');
+    expect(classify(`roles/common/${role}/tasks/install.yml`, TASKS)).toBe('none');
+  });
+});
