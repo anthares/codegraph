@@ -935,7 +935,9 @@ describe('ansible items with a key no Ansible key looks like', () => {
       expect(classify('servers.yml', text), text).toBe('none');
       expect(detects({ 'site.yml': text }), text).toBe(false);
     }
-    expect(classify('roles/web/tasks/main.yml', `- name: Look\n  command: uptime\n  ${key}: x\n`)).toBe('none');
+    // `@` starts no YAML key: reading stops there, and a role's task cut short counts by what was read.
+    const inRole = key === '@type' ? 'tasks' : 'none';
+    expect(classify('roles/web/tasks/main.yml', `- name: Look\n  command: uptime\n  ${key}: x\n`)).toBe(inRole);
   });
 
   // The same words where they are no key of the item.
@@ -1172,6 +1174,9 @@ describe('a file that is read in part', () => {
     ['none', 'charts/defaults/deploy.yaml', 'kind: Deployment\n{{- if .Values.x }}\napiVersion: apps/v1\n{{- end }}\n'],
     ['vars', 'group_vars/all.yml', 'kind: small\napp_port: 80\n'],
     ['vars', 'group_vars/all.yml', `app_port: 80\n${BAD}`],
+    ['none', 'group_vars/all.yml', 'kind: small\n] x\n'],
+    ['playbook', 'site.yml', `- hosts: all\n...\n${BAD}`],
+    ['playbook', 'site.yml', `- hosts: all\r\n---\r\n${BAD}`],
     // Includes alone make a playbook only when they are all there is.
     ['none', 'ci/matrix.yml', `- include: common.yml\n- image: golang\n${BAD}`],
     ['none', 'ci/matrix.yml', `- include: common.yml\n${BAD}`],
