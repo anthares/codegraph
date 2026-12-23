@@ -21,6 +21,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CodeGraph } from '../src';
 import { getDatabasePath } from '../src/db';
 import { referenceNameTail } from '../src/db/reference-tail';
+import { buildDeadCodeReport } from '../src/graph/dead-code';
 import { resolveNamedSymbolFlow, resolveNamedTokens } from '../src/graph/named-symbol-flow';
 import { ToolHandler } from '../src/mcp/tools';
 import { ansibleResolver } from '../src/resolution/frameworks/ansible';
@@ -476,8 +477,41 @@ describe('the name a failed reference waits under', () => {
     ['ansible', 'calls', 'ansible'],
     ['ansible.run', 'calls', 'run'],
     ['my-ansible:role:acme.nginx', 'calls', 'nginx'],
+    // Nor where it is a namespace, a module or a receiver named `ansible`: Rust and C++, Erlang, Lua.
+    ['ansible::run', 'calls', 'run'],
+    ['ansible::Runner::run', 'calls', 'run'],
+    ['ansible::role::apply', 'calls', 'apply'],
+    ['ansible::run/0', 'calls', 'run'],
+    ['ansible:run', 'calls', 'run'],
+    ['ansible:notify', 'calls', 'notify'],
   ])('%s (%s) still waits under %j', (reference, kind, tail) => {
     expect(referenceNameTail(reference, kind)).toBe(tail);
+  });
+});
+
+describe('a call into code that is itself named ansible', () => {
+  it.each(['ansible::run', 'ansible::role::apply', 'ansible::run/0', 'ansible:run', 'ansible:notify'])('%s is not claimed as an Ansible reference', async (name) => {
+    await index({ ...NAMESAKES });
+    const ref: UnresolvedRef = { fromNodeId: 'x', referenceName: name, referenceKind: 'calls', line: 1, column: 0, filePath: 'site.yml', language: 'yaml' };
+    expect(ansibleResolver.claimsReference!(name)).toBe(false);
+    expect(ansibleResolver.ownsReference!(ref, lastContext!)).toBe(false);
+  });
+
+  it.each([
+    ['Rust', { 'Cargo.toml': '[package]\nname = "shop"\nversion = "0.1.0"\n', 'src/main.rs': 'mod ansible;\n\nfn main() {\n    ansible::run();\n}\n' },
+      { 'src/ansible.rs': 'pub fn run() {}\n' }, 'src/main.rs::main -calls-> src/ansible.rs::run'],
+    ['C++', { 'main.cpp': '#include "ansible.h"\n\nint main() {\n  ansible::run();\n  return 0;\n}\n' },
+      { 'ansible.h': 'namespace ansible {\ninline void run() {}\n}\n' }, 'main.cpp::main -calls-> ansible.h::run'],
+    ['Erlang', { 'main.erl': '-module(main).\n-export([go/0]).\ngo() -> ansible:run().\n' },
+      { 'ansible.erl': '-module(ansible).\n-export([run/0]).\nrun() -> ok.\n' }, 'main.erl::go -calls-> ansible.erl::run'],
+    ['Lua', { 'main.lua': 'function go()\n  ansible:run()\nend\n' },
+      { 'ansible.lua': 'ansible = {}\n\nfunction ansible:run()\nend\n' }, 'main.lua::go -calls-> ansible.lua::run'],
+  ] as Array<[string, Files, Files, string]>)('links on sync when its target is added, in %s', async (_language, before, added, edge) => {
+    const { root, cg } = await index(before);
+    expect(codeEdges(root)).not.toContain(edge);
+    write(root, added);
+    await cg.sync();
+    expect(codeEdges(root)).toContain(edge);
   });
 });
 
@@ -514,6 +548,73 @@ inEachMode('a target added by a sync', () => {
       'site.yml::Write the settings -calls-> handlers.yml::reload /etc/nginx',
       'site.yml::Write the settings -calls-> plugins/modules/firewall_rule.py::firewall_rule.py',
     ]);
+  });
+});
+
+/** A playbook including `count` task files named `install.yml`, none of which is there. */
+const missingIncludes = (count: number): AnsibleFile => {
+  const paths = Array.from({ length: count }, (_, i) => `tasks/part${i}/install.yml`);
+  return ansibleFile(
+    `---\n- name: Set up\n  hosts: all\n  tasks:\n${paths.map((p) => `    - include_tasks: ${p}\n`).join('')}`,
+    run('Set up', ...paths.map(includeRef)),
+  );
+};
+
+describe('a failed Ansible reference and code of the name it waits for', () => {
+  const UNTIED = /references the index could not tie to a definition\*\* \((\d+)\)/;
+  const CODE: Files = {
+    'app/setup.py': 'def install():\n    return 1\n\n\ndef used():\n    return 2\n',
+    'app/main.py': 'from setup import used\n\nused()\n',
+  };
+
+  it('is not shown by explore as a reference to the code', async () => {
+    const { cg } = await index({ ...CODE, 'site.yml': missingIncludes(1) });
+    const text = await explore(cg, 'install');
+    expect(text).toContain('app/setup.py');
+    expect(text).not.toMatch(UNTIED);
+    expect(text).not.toContain('site.yml');
+  });
+
+  it('leaves the count to the references code did fail to link', async () => {
+    const { cg } = await index({ ...CODE, 'app/run.py': 'def go(runner):\n    runner.install()\n', 'site.yml': missingIncludes(3) });
+    const text = await explore(cg, 'install');
+    expect(UNTIED.exec(text)?.[1]).toBe('1');
+    expect(text).toContain('app/run.py:2');
+    expect(text).not.toContain('site.yml');
+  });
+
+  it('is still shown for an Ansible node of the name', async () => {
+    const handlers = ansibleFile('---\n- name: install\n  ansible.builtin.command: "true"\n', run('install'));
+    const { cg } = await index({ 'site.yml': missingIncludes(1), 'handlers.yml': handlers });
+    const text = await explore(cg, 'install');
+    expect(UNTIED.exec(text)?.[1]).toBe('1');
+    expect(text).toContain('site.yml:');
+  });
+
+  it('does not take the code off the list of symbols nothing refers to', async () => {
+    const dead = async (files: Files): Promise<string[]> =>
+      buildDeadCodeReport((await index(files)).cg, { includeExported: true }).entries.map((e) => e.node.name).filter((name) => name === 'install');
+    expect(await dead(CODE)).toEqual(['install']);
+    expect(await dead({ ...CODE, 'site.yml': missingIncludes(1) })).toEqual(['install']);
+  });
+
+  // A name more than 500 failed references wait under is not retried.
+  it('does not keep a call from linking on sync, however many there are', async () => {
+    const { root, cg } = await index({ 'app/go.js': 'export function go() {\n  install();\n}\n', 'site.yml': missingIncludes(501) });
+    write(root, { 'app/lib.js': 'export function install() {}\n' });
+    await cg.sync();
+    expect(codeEdges(root)).toEqual(['app/go.js::go -calls-> app/lib.js::install']);
+  });
+
+  it('is not kept from linking on sync by failed calls of that name, however many there are', async () => {
+    const calls = Array.from({ length: 501 }, () => '  common();\n').join('');
+    const { root, cg } = await index({
+      'app/go.js': `export function go() {\n${calls}}\n`,
+      'site.yml': ansibleFile('---\n- name: Set up\n  hosts: all\n  roles:\n    - common\n', run('Set up', roleRef('common'))),
+    });
+    write(root, { 'roles/common/tasks/main.yml': roleTasks('common', 'Install curl') });
+    await cg.sync();
+    expect(ansibleEdges(root)).toContain('site.yml::Set up -calls-> roles/common/tasks/main.yml::common');
   });
 });
 
@@ -649,6 +750,133 @@ describe('a flow query holding Ansible names of several words', () => {
   });
 });
 
+describe('an Ansible name of one word in a flow query', () => {
+  it.each([
+    'how does `web-tier` reach `nginx`?',
+    'how does "web-tier" reach "nginx"',
+    "how does 'web-tier' reach 'nginx'",
+    'how does web-tier reach nginx?',
+    'web-tier: how does it reach nginx.',
+    'nginx: how does web-tier reach it',
+    'reach nginx; start at web-tier',
+    'web-tier reaches (nginx)',
+  ])('is found with what is written around it: %s', async (query) => {
+    const { cg } = await index({ ...WEB, ...SERVER });
+    expect(namesIn(resolveNamedTokens(cg, query).named.values())).toEqual(['nginx', 'web-tier']);
+  });
+
+  it('is found whole when it ends like a file name', async () => {
+    const { cg } = await index({ ...WEB, 'roles/node.js/tasks/main.yml': roleTasks('node.js', 'Install node') });
+    for (const query of ['node.js nginx', 'how does node.js reach nginx', 'does `node.js` use nginx']) {
+      expect(namesIn(resolveNamedTokens(cg, query).named.values()), query).toEqual(['nginx', 'node.js']);
+    }
+  });
+
+  it('is found after more words than are looked up as code', async () => {
+    const { cg } = await index({ ...WEB, ...SERVER });
+    const words = Array.from({ length: 40 }, (_, i) => `word${i}`).join(' ');
+    expect(namesIn(resolveNamedTokens(cg, `${words} Configure web servers nginx`).named.values())).toEqual(['Configure web servers', 'nginx']);
+  });
+});
+
+/** Four roles with a handler and an entry of one name each, and four folders with a play of one name. */
+const ALIKE: Files = Object.fromEntries([
+  ...['web', 'web-tier', 'geerlingguy.cache', 'db'].flatMap((name): Array<[string, AnsibleFile]> => [
+    [`roles/${name}/tasks/main.yml`, roleTasks(name, `Install for ${name}`)],
+    [`roles/${name}/handlers/main.yml`, ansibleFile('---\n- name: restart nginx\n  ansible.builtin.command: "true"\n', run('restart nginx'))],
+  ]),
+  ...['staging', 'production', 'lab', 'demo'].map((name): [string, AnsibleFile] =>
+    [`envs/${name}/site.yml`, ansibleFile('---\n- name: Deploy the site\n  hosts: all\n  tasks: []\n', run('Deploy the site'))]),
+]);
+
+describe('an Ansible name with more than three definitions in a flow query', () => {
+  const found = (cg: CodeGraph, query: string): string[] =>
+    [...resolveNamedTokens(cg, query).named.values()].map((n) => `${n.filePath}::${n.name}`).sort();
+  const ofRole = (name: string): string[] => [`roles/${name}/handlers/main.yml::restart nginx`, `roles/${name}/tasks/main.yml::${name}`];
+
+  it.each([
+    ['web restart nginx', 'web'],
+    ['how does `web` restart nginx?', 'web'],
+    ['web-tier restart nginx', 'web-tier'],
+    ['geerlingguy.cache restart nginx', 'geerlingguy.cache'],
+    // A path in the query is no reason to take them all.
+    ['web restart nginx main.yml', 'web'],
+    ['site.yml web-tier restart nginx', 'web-tier'],
+  ])('is the one in the role the query names: %s', async (query, name) => {
+    const { cg } = await index(ALIKE);
+    expect(found(cg, query)).toEqual(ofRole(name));
+  });
+
+  it('is each one of the roles the query names', async () => {
+    const { cg } = await index(ALIKE);
+    expect(found(cg, 'web db restart nginx')).toEqual([...ofRole('db'), ...ofRole('web')].sort());
+  });
+
+  it('is the entry of the role the query names', async () => {
+    const { cg } = await index(ALIKE);
+    expect(found(cg, 'web main')).toEqual(['roles/web/tasks/main.yml::main', 'roles/web/tasks/main.yml::web']);
+  });
+
+  it('is the play in the folder the query names', async () => {
+    const { cg } = await index(ALIKE);
+    expect(found(cg, 'staging Deploy the site')).toEqual(['envs/staging/site.yml::Deploy the site']);
+  });
+
+  it.each([
+    'how to restart nginx',
+    'restart nginx main.yml',
+    'restart nginx handlers in roles',
+    'Deploy the site envs site.yml',
+  ])('is left out as any ambiguous name is, where none is named: %s', async (query) => {
+    const { cg } = await index(ALIKE);
+    expect(found(cg, query)).toEqual([]);
+  });
+});
+
+describe('a flow query with more names than are searched from', () => {
+  it('starts at the play it names in full', async () => {
+    const three = (name: string): Files => Object.fromEntries(
+      ['', 'apps/one/', 'apps/two/'].map((above) => [`${above}roles/${name}/tasks/main.yml`, roleTasks(name, `Install ${name}`)]));
+    const main = (name: string): AnsibleFile => ansibleFile(`---\n- name: ${name}\n  ansible.builtin.command: "true"\n`, run(name));
+    const nginx = Object.fromEntries(Object.entries(three('nginx')).map(([file]) => [file, ansibleFile('---\n[]\n', role('nginx', roleEntryRef('nginx', 'tasks', 'main')), run('main'))]));
+    // Three definitions each of `nginx`, `common` and `main`: nine places to start from before the play.
+    const common = Object.fromEntries(Object.keys(three('common')).map((file) => [file.replace('tasks', 'vars'), ansibleFile('---\nport: 80\n', role('common'))]));
+    const { cg } = await index({ 'site.yml': WEB['site.yml']!, ...nginx, ...common, 'other.yml': main('Another') });
+    const query = 'Configure web servers nginx common main';
+    expect(resolveNamedTokens(cg, query).named.size).toBe(10);
+    expect(chainOf(cg, query)).toEqual(['Configure web servers', 'nginx', 'main']);
+    expect(await explore(cg, query)).toMatch(/^1\. Configure web servers\b/m);
+  });
+});
+
+/** What a query's names could be read as differently, were they Ansible's: quoted, like a file, late, ambiguous, many. */
+const NAMED_CODE: Files = {
+  'store.js': `${['Cart', 'Order', 'User', 'Page'].map((name) => `export class ${name} {\n  save() {\n    return write${name}();\n  }\n}\nfunction write${name}() {}\n`).join('')}`,
+  'steps.js': Array.from({ length: 10 }, (_, i) => `export function step${i}() {\n  ${i < 9 ? `step${i + 1}()` : 'return 1'};\n}\n`).join('') +
+    Array.from({ length: 8 }, (_, i) => `export function alone${i}() {}\n`).join(''),
+};
+
+describe('a flow query that holds only code, whatever the names look like', () => {
+  const words = Array.from({ length: 16 }, (_, i) => `word${i}`).join(' ');
+  const alone = Array.from({ length: 8 }, (_, i) => `alone${i}`);
+  it.each([
+    ['quoted names', '"step0" `step1` step2? step3 step4', ['step3', 'step4'], ['step3', 'step4']],
+    ['a name like a file\'s', 'step3.js step4', ['step3', 'step4'], ['step3', 'step4']],
+    ['names after sixteen others', `${words} step3 step4`, [], undefined],
+    ['an ambiguous name', 'save step4', ['step4'], undefined],
+    ['an ambiguous name and a path', 'save store.js step4', ['step4'], undefined],
+    ['an ambiguous name and its class', 'Cart save writeCart', ['save', 'writeCart'], ['save', 'writeCart']],
+    // Eight are searched from, in the order written, and none of these calls anything.
+    ['more names than are searched from', `${alone.join(' ')} step3 step4`, [...alone, 'step3', 'step4'], undefined],
+  ] as Array<[string, string, string[], string[] | undefined]>)('is answered as it was: %s', async (_what, query, named, chain) => {
+    for (const files of [NAMED_CODE, { ...NAMED_CODE, ...WEB }]) {
+      const { cg } = await index(files);
+      expect(namesIn(resolveNamedTokens(cg, query).named.values())).toEqual(named);
+      expect(chainOf(cg, query)).toEqual(chain);
+    }
+  });
+});
+
 describe('a flow query that holds no Ansible name', () => {
   it.each([
     ['a project without Ansible', SERVER],
@@ -699,6 +927,21 @@ inEachMode('a role that a sync adds nearer', () => {
     write(root, { 'apps/web/roles/common/tasks/main.yml': roleTasks('common', 'Install vim') });
     await cg.sync();
     expect(roleOf(root)).toEqual(NEAR);
+  });
+
+  // More than 500 edges to a name are past the ceiling under which a sync resolves them again.
+  it.each([3, 510])('takes it, and leaves alone the %i calls code makes to a function of that name', async (count) => {
+    const code: Files = {
+      'app/common.js': `function common() {}\n\nexport function start() {\n${'  common();\n'.repeat(count)}}\n`,
+    };
+    const { root, cg } = await index({ ...FAR_ROLE, ...code });
+    const calls = () => edges(root).filter((e) => e.targetFile === 'app/common.js').map((e) => e.id);
+    const before = calls();
+    expect(before).toHaveLength(count);
+    write(root, { 'apps/web/roles/common/tasks/main.yml': roleTasks('common', 'Install vim') });
+    await cg.sync();
+    expect(roleOf(root)).toEqual(NEAR);
+    expect(calls()).toEqual(before);
   });
 
   it('gives the reference back when it is removed', async () => {
