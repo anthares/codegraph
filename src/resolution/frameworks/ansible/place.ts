@@ -60,3 +60,14 @@ export function placeOf(filePath: string): Place {
   }
   return { folder: inRole ? null : outside, inRole };
 }
+
+/**
+ * The role a file is in. Outside any role, the nearest folder above it whose
+ * name is not Ansible's own: `staging` for `envs/staging/tasks/web.yml`.
+ */
+export function roleOrFolderOf(filePath: string): string | null {
+  const folders = filePath.split(/[\\/]/).slice(0, -1);
+  const roles = folders.lastIndexOf('roles');
+  if (roles >= 0 && roles + 1 < folders.length) return folders[roles + 1]!;
+  return folders.reverse().find((folder) => folder !== 'roles' && !FOLDERS.has(folder)) ?? null;
+}

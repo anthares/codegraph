@@ -105,6 +105,7 @@ import type { EdgeKind, Node, NodeKind } from '../types';
 import { isTestFile } from '../search/query-utils';
 import { lexicalPathWithinRoot } from '../utils';
 import { isObjectDataMember } from '../resolution/object-members';
+import { nameKey } from '../resolution/frameworks/ansible/nodes';
 
 // =============================================================================
 // Caps and defaults
@@ -563,7 +564,7 @@ export function buildDeadCodeReport(cg: CodeGraph, query: DeadCodeQuery = {}): D
   surviving.push(...reachable);
 
   const names = surviving.map((row) => row.node.name);
-  const unresolved = cg.getUnresolvedNamesAmong(names);
+  const unresolved = cg.getUnresolvedNamesAmong(surviving.map((row) => nameKey(row.node)));
   const ambiguousNames = cg.getAmbiguousReferencedNames(names);
   // Asked only about the members no earlier rule in the loop below drops.
   const hooks = byNameHookCandidates(
@@ -594,7 +595,7 @@ export function buildDeadCodeReport(cg: CodeGraph, query: DeadCodeQuery = {}): D
       excluded.hooks += 1;
       continue;
     }
-    if (unresolved.has(row.node.name)) {
+    if (unresolved.has(nameKey(row.node))) {
       excluded.unresolvedName += 1;
       continue;
     }

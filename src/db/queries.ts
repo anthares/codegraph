@@ -23,8 +23,8 @@ import { isTestFile, kindBonus, nameMatchBonus, scorePathRelevance } from '../se
 import { parseQuery, boundedEditDistance, type ParsedQuery } from '../search/query-parser';
 import { isGeneratedFile } from '../extraction/generated-detection';
 import { splitIdentifierSegments } from '../search/identifier-segments';
-import { ANSIBLE_NODE_SQL, isAnsibleNode } from '../resolution/frameworks/ansible/nodes';
-import { isModuleKey, referenceNameTail, MEMBER_TAIL_SQL, MODULE_PARKED_SQL } from './reference-tail';
+import { ANSIBLE_NODE_SQL, NAME_KEY_SQL, ansibleNameOf, ansibleNodeSql, isAnsibleNode } from '../resolution/frameworks/ansible/nodes';
+import { isModuleKey, parkedTail, MEMBER_TAIL_SQL, MODULE_PARKED_SQL } from './reference-tail';
 import { OBJECT_DATA_MEMBER_SQL } from '../resolution/object-members';
 import { findListedMembers, findListedMembersHoldingTwo, listedMemberId, memberNameWords, parseListedMemberId, type ListedMember } from '../search/object-member-names';
 import { ParameterFlowQueries } from './parameter-flow-queries';
@@ -5330,7 +5330,7 @@ export class QueryBuilder {
     let changed = 0;
     const markMany = this.db.transaction((items: typeof refs) => {
       for (const ref of items) {
-        changed += stmt.run(ref.nameTail ?? referenceNameTail(ref.referenceName, ref.referenceKind), ref.fromNodeId, ref.referenceName, ref.referenceKind).changes;
+        changed += stmt.run(ref.nameTail ?? parkedTail(ref.referenceName, ref.referenceKind), ref.fromNodeId, ref.referenceName, ref.referenceKind).changes;
       }
     });
     markMany(refs);
@@ -5353,7 +5353,7 @@ export class QueryBuilder {
     let changed = 0;
     const markMany = this.db.transaction((items: typeof refs) => {
       for (const ref of items) {
-        changed += stmt.run(ref.nameTail ?? referenceNameTail(ref.referenceName, ref.referenceKind), ref.rowId).changes;
+        changed += stmt.run(ref.nameTail ?? parkedTail(ref.referenceName, ref.referenceKind), ref.rowId).changes;
       }
     });
     markMany(refs);
@@ -5719,6 +5719,9 @@ export class QueryBuilder {
    * import path` must not push `path` over the ceiling and leave the edges the
    * new definitions moved unrebound. They are still returned under a name
    * that stays below it.
+   *
+   * `names` are keys (`nameKey`): a name of code finds no edge to an Ansible
+   * node, and each kind has a ceiling of its own.
    */
   getResolutionEdgesByTargetName(
     names: string[],
@@ -5726,6 +5729,22 @@ export class QueryBuilder {
     countedUpToEdgeId?: number
   ): Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }> {
     if (names.length === 0) return [];
+    const ansible = names.flatMap((key) => ansibleNameOf(key) ?? []);
+    if (ansible.length > 0) {
+      const code = names.filter((key) => ansibleNameOf(key) === null);
+      return [code, ansible].flatMap((own, i) => this.resolutionEdgesInto(own, i === 1, perNameCeiling, countedUpToEdgeId));
+    }
+    return this.resolutionEdgesInto(names, false, perNameCeiling, countedUpToEdgeId);
+  }
+
+  private resolutionEdgesInto(
+    names: string[],
+    ansible: boolean,
+    perNameCeiling: number,
+    countedUpToEdgeId?: number
+  ): Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }> {
+    // `+` keeps the lookup on the names' index.
+    const own = `${ansible ? '' : 'NOT '}${ansibleNodeSql('+tgt.id')}`;
 
     // Pass 1: per-name edge counts, chunked under the SQLite parameter limit.
     const keep: string[] = [];
@@ -5738,7 +5757,7 @@ export class QueryBuilder {
           `SELECT tgt.name AS name, COUNT(*) AS count
              FROM edges e
              JOIN nodes tgt ON tgt.id = e.target
-            WHERE tgt.name IN (${placeholders})
+            WHERE tgt.name IN (${placeholders}) AND ${own}
               AND (e.provenance IS NULL OR e.provenance != 'heuristic')
               ${counted}
             GROUP BY tgt.name`
@@ -5762,7 +5781,7 @@ export class QueryBuilder {
              FROM edges e
              JOIN nodes tgt ON tgt.id = e.target
              JOIN nodes src ON src.id = e.source
-            WHERE tgt.name IN (${placeholders})
+            WHERE tgt.name IN (${placeholders}) AND ${own}
               AND (e.provenance IS NULL OR e.provenance != 'heuristic')`
         )
         .all(...chunk) as Array<EdgeRow & { source_file_path: string; source_language: Language }>;
@@ -6193,7 +6212,7 @@ export class QueryBuilder {
       const chunk = filePaths.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
       const placeholders = chunk.map(() => '?').join(',');
       const rows = this.db
-        .prepare(`SELECT DISTINCT name FROM nodes WHERE file_path IN (${placeholders})${kindFilter}`)
+        .prepare(`SELECT DISTINCT ${NAME_KEY_SQL} AS name FROM nodes WHERE file_path IN (${placeholders})${kindFilter}`)
         .all(...chunk, ...(kinds ?? [])) as Array<{ name: string }>;
       for (const row of rows) names.add(row.name);
     }
@@ -6223,9 +6242,9 @@ export class QueryBuilder {
       const chunk = filePaths.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
       const placeholders = chunk.map(() => '?').join(',');
       const rows = this.db
-        .prepare(`SELECT file_path, name, SUM(language = 'python' AND kind IN ('function', 'method')) AS python_defs
-                    FROM nodes WHERE file_path IN (${placeholders}) AND NOT ${OBJECT_DATA_MEMBER_SQL} GROUP BY file_path, name`)
-        .all(...chunk) as Array<{ file_path: string; name: string; python_defs: number }>;
+        .prepare(`SELECT file_path, ${NAME_KEY_SQL} AS key, SUM(language = 'python' AND kind IN ('function', 'method')) AS python_defs
+                    FROM nodes WHERE file_path IN (${placeholders}) AND NOT ${OBJECT_DATA_MEMBER_SQL} GROUP BY file_path, key`)
+        .all(...chunk) as Array<{ file_path: string; key: string; python_defs: number }>;
       // NUL-joined: a path or a symbol name can contain a space, never a NUL.
       // A Python name a file defines more than once (typing.overload stubs and
       // the def below them) also counts its defs, behind a \u0001 in the file's
@@ -6233,7 +6252,7 @@ export class QueryBuilder {
       // name (#2963) while the set of names stays the same.
       for (const row of rows) {
         const file = row.python_defs > 1 ? `${row.file_path}\u0001${row.python_defs}` : row.file_path;
-        pairs.add(`${file}\0${row.name}`);
+        pairs.add(`${file}\0${row.key}`);
       }
     }
     return pairs;

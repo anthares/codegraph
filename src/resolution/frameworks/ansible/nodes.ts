@@ -26,7 +26,30 @@ export function isAnsibleNode(node: Pick<Node, 'id'>): boolean {
 }
 
 /** {@link isAnsibleNode} in SQL: a range of ids (`;` follows `:`), so one index seek finds a project without any. */
-export const ANSIBLE_NODE_SQL = "(id >= 'ansible:' AND id < 'ansible;')";
+export const ansibleNodeSql = (id: string): string => `(${id} >= 'ansible:' AND ${id} < 'ansible;')`;
+export const ANSIBLE_NODE_SQL = ansibleNodeSql('id');
+
+/**
+ * What stands for a node's name where names are matched against references: a
+ * failed one's tail, a sync's definition delta. Names of code stand for
+ * themselves, Ansible's for `ansible:<name>`, so a role `common` and a function
+ * `common` are never taken for each other, nor counted together.
+ */
+export function nameKey(node: Pick<Node, 'id' | 'name'>): string {
+  return isAnsibleNode(node) ? ansibleNameKey(node.name) : node.name;
+}
+
+export function ansibleNameKey(name: string): string {
+  return ID_PREFIX + name;
+}
+
+/** The name an Ansible key stands for, or null for a name of code. */
+export function ansibleNameOf(key: string): string | null {
+  return key.startsWith(ID_PREFIX) ? key.slice(ID_PREFIX.length) : null;
+}
+
+/** {@link nameKey} in SQL. */
+export const NAME_KEY_SQL = `CASE WHEN ${ANSIBLE_NODE_SQL} THEN 'ansible:' || name ELSE name END`;
 
 /** `nodes` without Ansible's: the same array when it holds none, as a lookup can keep an index by its array. */
 export function withoutAnsibleNodes(nodes: Node[]): Node[] {

@@ -38,6 +38,8 @@ import { isTestFile, splitAtCjkSwitches, isQueryNameToken } from '../search/quer
 
 import { qualifiedSymbolMatches } from './symbol-lookup';
 import { goPackageReaderFor } from './go-package';
+import { isAnsibleNode, withoutAnsibleNodes } from '../resolution/frameworks/ansible/nodes';
+import { roleOrFolderOf } from '../resolution/frameworks/ansible/place';
 
 // Preserve the existing imports while sharing the matcher with the CLI and MCP.
 export { RUST_PATH_PREFIXES, lastQualifierPart, matchesSymbol } from './symbol-lookup';
@@ -284,21 +286,24 @@ export function flowTokens(query: string): string[] {
 
 /**
  * The Ansible names a query holds, in the order written, each with its nodes.
- * `Install nginx package` or `web-tier` is no token above, so the runs of words
- * are looked up as they stand. A longer name wins over one inside it. All are
- * one bounded read, which a project without Ansible answers with one index seek.
+ * `Install nginx package`, `web-tier` or `node.js` is no token above, so the
+ * runs of words are looked up as they stand. A longer name wins over one inside
+ * it. All are one bounded read, which a project without Ansible answers with
+ * one index seek. `alone` is the words outside every name of several words.
  */
-function ansiblePhrases(cg: CodeGraph, query: string): Map<string, Node[]> {
+function ansiblePhrases(cg: CodeGraph, query: string, tokens: readonly string[]): { phrases: Map<string, Node[]>; alone: Set<string> } {
+  const known = new Set(tokens);
+  // `restart nginx,` and `"restart nginx"` name it too.
+  const bare = (text: string): string => text.replace(/^["'`([]+|["'`)\],;:.?!]+$/g, '');
   const words = query.trim().split(/\s+/, MAX_PHRASE_WORDS);
   const runs = new Map<string, Array<{ from: number; to: number }>>();
   for (let from = 0; from < words.length; from++) {
     for (let to = from + 1; to <= Math.min(words.length, from + MAX_PHRASE_LENGTH); to++) {
       const written = words.slice(from, to).join(' ');
       if (written.length > MAX_PHRASE_CHARS) break;
-      // `restart nginx,` and `"restart nginx"` name it too.
-      for (const name of new Set([written, written.replace(/^["'`([]+|["'`)\],;:.?!]+$/g, '')])) {
-        // A token already, looked up with every language's names below.
-        if (name === '' || isQueryNameToken(name)) continue;
+      for (const name of new Set([written, bare(written)])) {
+        // A token is looked up with every language's names below.
+        if (name === '' || known.has(name)) continue;
         const at = runs.get(name);
         if (at) at.push({ from, to });
         else runs.set(name, [{ from, to }]);
@@ -312,6 +317,7 @@ function ansiblePhrases(cg: CodeGraph, query: string): Map<string, Node[]> {
     else byName.set(node.name, [node]);
   }
   const taken = new Set<number>();
+  const inSeveral = new Set<number>();
   const found: Array<{ from: number; name: string }> = [];
   const longestFirst = [...byName.keys()]
     .flatMap((name) => runs.get(name)!.map((run) => ({ ...run, name })))
@@ -319,11 +325,16 @@ function ansiblePhrases(cg: CodeGraph, query: string): Map<string, Node[]> {
   for (const { from, to, name } of longestFirst) {
     const own = Array.from({ length: to - from }, (_, i) => from + i);
     if (own.some((i) => taken.has(i))) continue;
-    for (const i of own) taken.add(i);
+    for (const i of own) {
+      taken.add(i);
+      if (own.length > 1) inSeveral.add(i);
+    }
     found.push({ from, name });
   }
   found.sort((a, b) => a.from - b.from);
-  return new Map(found.slice(0, MAX_TOKENS).map(({ name }) => [name, byName.get(name)!]));
+  const phrases = new Map(found.slice(0, MAX_TOKENS).map(({ name }) => [name, byName.get(name)!]));
+  const alone = new Set(words.filter((word, i) => !inSeveral.has(i) && word.length <= MAX_PHRASE_CHARS).map(bare));
+  return { phrases, alone };
 }
 
 /**
@@ -345,15 +356,16 @@ export function resolveNamedTokens(
   const tokens = directed && opts.from && opts.to
     ? [...new Set([normalizeToken(opts.from), normalizeToken(opts.to)])]
     : flowTokens(query);
-  const phrases = directed ? new Map<string, Node[]>() : ansiblePhrases(cg, query);
-  tokens.push(...phrases.keys());
-  out.tokens = tokens;
-  if (tokens.length < 2) return out;
+  const { phrases, alone } = directed
+    ? { phrases: new Map<string, Node[]>(), alone: new Set<string>() }
+    : ansiblePhrases(cg, query, tokens);
+  out.tokens = [...tokens, ...phrases.keys()];
+  if (out.tokens.length < 2) return out;
 
   // Pool of name SEGMENTS (Class + method from every token), used to keep an
   // ambiguous simple name only where its CONTAINER class is itself named.
   const segPool = new Set<string>();
-  for (const t of tokens) for (const s of t.toLowerCase().split(/::|\./)) if (s) segPool.add(s);
+  for (const t of out.tokens) for (const s of t.toLowerCase().split(/::|\./)) if (s) segPool.add(s);
 
   // RAW edges, not getCallers/getCallees: those return one row per NEIGHBOUR
   // (the #1086 de-dup), so when a pair is joined by BOTH a static and a
@@ -366,19 +378,25 @@ export function resolveNamedTokens(
       (e) => e.provenance === 'heuristic'
     );
 
-  for (const t of tokens) {
+  // Phrases first: common words must not fill MAX_NAMED before them.
+  for (const t of [...phrases.keys(), ...tokens]) {
     const hits = phrases.get(t) ?? findAllSymbols(cg, t).nodes;
-    const cands = hits.filter((n) => FLOW_CALLABLE_KINDS.has(n.kind));
+    const callable = hits.filter((n) => FLOW_CALLABLE_KINDS.has(n.kind));
+    // Ansible's come last and are counted apart, so code is picked as if alone.
+    const code = withoutAnsibleNodes(callable);
+    const cands = code === callable ? code : [...code, ...callable.filter(isAnsibleNode)];
     out.tokenFamily.set(t, cands);
     // A qualified or otherwise-specific name (<=3 hits) keeps all of them.
-    const specific = cands.length <= 3;
+    const specific = (n: Node): boolean => (isAnsibleNode(n) ? cands.length - code.length : code.length) <= 3;
     // In directed mode every candidate is kept and the search decides: the pair
     // of overloads that actually connects IS the disambiguation, and co-naming
     // has nothing to work with when the whole query is two words.
     const pick =
-      specific || directed
+      directed
         ? cands
         : cands.filter((n) => {
+            if (specific(n)) return true;
+            if (isAnsibleNode(n)) return alone.has(roleOrFolderOf(n.filePath) ?? '');
             const segs = (n.qualifiedName || '').toLowerCase().split(/::|\./).filter(Boolean);
             const container = segs.length >= 2 ? segs[segs.length - 2] : '';
             return !!container && segPool.has(container);
@@ -393,7 +411,7 @@ export function resolveNamedTokens(
     const precise = phrases.has(t) || isPreciseToken(t);
     for (const n of kept) {
       out.named.set(n.id, n);
-      if (specific) out.uniqueNamedNodeIds.add(n.id);
+      if (specific(n)) out.uniqueNamedNodeIds.add(n.id);
       if (precise) out.preciseNamedIds.add(n.id);
     }
     // Same token, non-callable synthesized endpoints. Capped per token so one
@@ -741,7 +759,10 @@ export function resolveNamedSymbolFlow(
         }
         return out;
       };
-      for (const seed of [...flow.named.values()].slice(0, MAX_SEEDS)) {
+      // Ansible's names take no place of code's, nor code's of theirs.
+      const named = [...flow.named.values()];
+      const seeds = [...withoutAnsibleNodes(named).slice(0, MAX_SEEDS), ...named.filter(isAnsibleNode).slice(0, MAX_TOKENS)];
+      for (const seed of seeds) {
         const { parent, reached } = walkCalls(calleesOf, seed, namedIds, maxHops, maxBridge);
         // Explore's rule: the DEEPEST named sink this seed can reach. Of two as
         // deep, the one whose route passes more named symbols, as in the walk.

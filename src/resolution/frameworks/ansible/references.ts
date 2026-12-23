@@ -63,14 +63,17 @@ export function moduleRef(name: string): string {
   return MODULE + name;
 }
 
-/** Whether a name is in the space reserved for Ansible's references. */
+/**
+ * Whether a builder here wrote the name. The prefix alone is not enough: code
+ * can call into a module of its own named `ansible` (`ansible::run`).
+ */
 export function isAnsibleRef(referenceName: string): boolean {
-  return referenceName.startsWith(ANSIBLE_REF_PREFIX);
+  return parseAnsibleRef(referenceName) !== null;
 }
 
 /** What a reference name says, or null when no builder here wrote it. Never throws. */
 export function parseAnsibleRef(referenceName: string): AnsibleRef | null {
-  if (!isAnsibleRef(referenceName)) return null;
+  if (!referenceName.startsWith(ANSIBLE_REF_PREFIX)) return null;
   const after = (start: string): string => referenceName.slice(start.length);
   if (referenceName.startsWith(ROLE)) return { kind: 'role', name: after(ROLE) };
   if (referenceName.startsWith(INCLUDE)) return { kind: 'include', path: after(INCLUDE) };

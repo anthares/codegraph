@@ -19,6 +19,7 @@
 import type CodeGraph from '../index';
 import type { Edge, EdgeKind, Node, NodeKind, UnresolvedReference } from '../types';
 import { goPackageReaderFor } from './go-package';
+import { nameKey } from '../resolution/frameworks/ansible/nodes';
 
 /** How a site depends on the definition, in the order an answer lists them. */
 export type ReferenceRelation =
@@ -529,7 +530,7 @@ export function collectReferenceSites(cg: CodeGraph, def: Node, opts: ReferenceR
     try {
       // One that is already a site (linked one way, parked another, or written
       // as this definition's) is not unlinked.
-      const found = cg.getUnlinkedReferencesNamed(def.name, Math.min(MAX_UNLINKED_READ, opts.unlinkedLimit + sites.length));
+      const found = cg.getUnlinkedReferencesNamed(nameKey(def), Math.min(MAX_UNLINKED_READ, opts.unlinkedLimit + sites.length));
       const isSite = (r: UnresolvedReference) => byLine.has(keyOf(r.filePath ?? '', r.line));
       unlinked = found.refs.filter((r) => !isSite(r)).slice(0, opts.unlinkedLimit);
       unlinkedTotal = Math.max(unlinked.length, found.total - found.refs.filter(isSite).length);

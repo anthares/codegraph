@@ -77,7 +77,7 @@ import { stripCommentsForRegex } from './strip-comments';
 import { lexicalPathWithinRoot } from '../utils';
 import type { CrossFileNodes, ReExport } from './types';
 import { iterateWithoutObjectDataMembers, withoutObjectDataMembers } from './object-members';
-import { isAnsibleNode, iterateWithoutAnsibleNodes, withoutAnsibleNodes } from './frameworks/ansible/nodes';
+import { isAnsibleNode, iterateWithoutAnsibleNodes, nameKey, withoutAnsibleNodes } from './frameworks/ansible/nodes';
 import { resurrectRefFromDroppedEdge } from './resurrect-ref';
 import { LRUCache } from './lru-cache';
 import { isTestPath } from '../search/query-utils';
@@ -713,7 +713,7 @@ export class ReferenceResolver {
     return updated;
   }
 
-  /** The names of the Ansible roles the last runPostExtract added, for a sync to rebind what a farther one had. */
+  /** The keys (`nameKey`) of the Ansible roles the last runPostExtract added, for a sync to rebind what a farther one had. */
   addedAnsibleRoles: string[] = [];
 
   /**
@@ -752,7 +752,7 @@ export class ReferenceResolver {
     }
     if (added.length > 0) {
       this.queries.insertNodes(added);
-      for (const node of added) if (isAnsibleNode(node)) this.addedAnsibleRoles.push(node.name);
+      for (const node of added) if (isAnsibleNode(node)) this.addedAnsibleRoles.push(nameKey(node));
       const ids = new Set(added.map((n) => n.id));
       this.queries.insertUnresolvedRefsBatch(result.references.filter((r) => ids.has(r.fromNodeId)));
       changed += added.length;

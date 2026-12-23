@@ -6,7 +6,8 @@
  * module references had ones of their own.
  */
 
-import { ansibleTargetName, isAnsibleRef } from '../resolution/frameworks/ansible/references';
+import { ansibleNameKey } from '../resolution/frameworks/ansible/nodes';
+import { ansibleTargetName, parseAnsibleRef } from '../resolution/frameworks/ansible/references';
 
 /**
  * Last segment of a (possibly dotted/qualified) reference name — the part a
@@ -43,7 +44,8 @@ import { ansibleTargetName, isAnsibleRef } from '../resolution/frameworks/ansibl
  * (`Nginx: reload`): its tail is that whole name.
  */
 export function referenceNameTail(referenceName: string, referenceKind?: string): string {
-  if (isAnsibleRef(referenceName)) return ansibleTargetName(referenceName) ?? referenceName;
+  const ansible = ansibleTargetName(referenceName);
+  if (ansible !== null) return ansible;
   if (referenceKind === 'imports' && referenceName.replace(/\/+$/, '').includes('/')) {
     const stem = pathStem(referenceName);
     if (stem) return stem;
@@ -63,6 +65,16 @@ export function referenceNameTail(referenceName: string, referenceKind?: string)
   const base = referenceName.replace(/\/\d{1,3}$/, '') || referenceName;
   const idx = Math.max(base.lastIndexOf('.'), base.lastIndexOf(':'));
   return idx >= 0 ? base.slice(idx + 1) : base;
+}
+
+/**
+ * What a failed reference is parked under: its tail, or for one that waits for
+ * an Ansible node that node's key (`nameKey`). A module is a file of code.
+ */
+export function parkedTail(referenceName: string, referenceKind: string): string {
+  const tail = referenceNameTail(referenceName, referenceKind);
+  const ansible = parseAnsibleRef(referenceName);
+  return ansible && ansible.kind !== 'module' ? ansibleNameKey(tail) : tail;
 }
 
 /** A file name with an extension: 'price.liquid', 'icon.logo.liquid', 'about.tsx' — not 'x.component#Name'. */
