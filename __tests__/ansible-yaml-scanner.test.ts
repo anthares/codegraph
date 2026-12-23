@@ -1039,6 +1039,32 @@ describe('text that broke the scanner once', () => {
     expect(scanYaml(folded).comments.map((range) => covered(folded, range))).toEqual(['#  two']);
   });
 
+  it('runs a plain value on over a tab that follows enough spaces, as libyaml does', () => {
+    const content = lines('- shell: echo a', '    \t--flag b', '  register: out', '- name: two');
+    expect(read(content)).toEqual([{ shell: 'echo a --flag b', register: 'out' }, { name: 'two' }]);
+    expect(scanYaml(content).unplacedLines).toEqual([]);
+    // Too few spaces before the tab: PyYAML and libyaml both refuse it.
+    for (const indent of ['  \t', '\t  ', '\t']) {
+      expect(scanYaml(lines('- shell: echo a', `${indent}--flag b`)).unplacedLines, JSON.stringify(indent)).toEqual([2]);
+    }
+  });
+
+  it('gives a block scalar of white space one text, whatever stands below it', () => {
+    for (const below of ['', 'b: 1\n', '] x\n', '---\n']) {
+      const content = `a: |\n  \t\n${below}`;
+      const scan = scanYaml(content);
+      expect(at(scan, 'a'), JSON.stringify(below)).toMatchObject({ text: '\t\n' });
+      expect(brokenPromise(content, scan), JSON.stringify(below)).toBeNull();
+    }
+    expect(read('a: |\n    \n')).toEqual({ a: '\n' });
+  });
+
+  // Known limit: Ansible reads these files. None of 7,161 public YAML files had one.
+  it('refuses, though it is valid YAML, a hidden line break in quotes and an explicit key', () => {
+    expect(scanYaml(lines('- msg: "foo\u2028bar"', '- after: 1')).unplacedLines).toEqual([1, 2]);
+    expect(scanYaml(lines('a: 1', '? b', ': 2', 'c: 3')).unplacedLines).toEqual([2, 3, 4]);
+  });
+
   it('gives the anchor before a key to the key, and its column to the mapping', () => {
     const inItem = lines('- &x a: 1', '  b: 2');
     expect(read(inItem)).toEqual([{ a: '1', b: '2' }]);
