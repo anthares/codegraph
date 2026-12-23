@@ -97,7 +97,12 @@ export type YamlNode = YamlScalar | YamlAlias | YamlMapping | YamlSequence;
 export interface YamlScan {
   /** The top value of each document, in order. A document with no value is left out. */
   documents: YamlNode[];
-  /** Each comment, from its `#` to the end of its line, in order. */
+  /**
+   * Each comment, from its `#` to the end of its line, in order. One after the
+   * header of a block scalar that has text is inside that scalar's range too.
+   * Nothing else overlaps: any other two of the keys, scalars, aliases and
+   * comments stand apart.
+   */
   comments: YamlRange[];
   /**
    * The lines that could not be read, ascending, each once. Blank lines may be
@@ -108,14 +113,29 @@ export interface YamlScan {
    * these lines. So a caller that shows only ranges it chose, and nothing from
    * these lines, shows nothing it did not mean to.
    *
+   * A line with a line break in it that is not `\n` or `\r\n` is always here,
+   * even when the break is in a quote or a comment: Ansible ends a line at a
+   * lone `\r`, at U+0085, U+2028 and U+2029, so it reads something else there.
+   *
    * What is on such a line may or may not be in the tree as well; the line
    * wins. A line that cannot be read closes no collection, wherever it is
    * indented, so it costs only itself when the next one stands where a key or
-   * an item of an open one would. A quote or bracket that is never closed costs
-   * at least the lines indented under it, and at most every line up to the next
+   * an item of an open one would. There are two exceptions.
+   *
+   * What a line opens goes with it. When it ends with a key's colon or with the
+   * header of a block scalar, a comment aside, the lines indented under it are
+   * here too, and so are the items beside such a key; they are never comments,
+   * nor given to the key before. A quote or bracket left open on it costs at
+   * least the lines indented under it, and at most every line up to the next
    * document marker; so may one that closes on a later line with text after it.
-   * So does a block scalar whose header cannot be read, or that stands where
-   * nothing can: the lines indented under it are its text, never keys.
+   * Of a line indented with a tab only the spaces before the tab count, and
+   * under a line that opens something, one with a tab is always deeper. No item
+   * is taken to stand beside a key that a tab indents.
+   *
+   * A line that starts with a dash where an item could stand, the first of a
+   * sequence included, is an item all the same. It ends the item before it and
+   * holds `null`, and every line indented under its dash is here: half a task
+   * could be taken for another one.
    *
    * YAML that Ansible files have no use for is reported here instead of being
    * read: directives, and keys that are not scalars. So may be anything

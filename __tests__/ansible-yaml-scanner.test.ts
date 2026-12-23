@@ -104,6 +104,7 @@ const isBefore = (line: number, column: number, otherLine: number, otherColumn: 
 function brokenPromise(content: string, scan: YamlScan): string | null {
   const text = content.split(/\r?\n/);
   const shown: YamlRange[] = [];
+  const blocks = new Map<number, YamlRange>();
   let wrong: string | null = null;
   const inText = (range: YamlRange): boolean =>
     range.line >= 1 &&
@@ -127,12 +128,16 @@ function brokenPromise(content: string, scan: YamlScan): string | null {
       wrong ??= `a value outside what holds it: ${JSON.stringify(range)}`;
     }
     if (node.kind === 'scalar' || node.kind === 'alias') shown.push(range);
+    if (node.kind === 'scalar' && (node.style === 'literal' || node.style === 'folded')) blocks.set(range.line, range);
   });
   for (const comment of scan.comments) {
     if (!inText(comment) || comment.line !== comment.endLine || text[comment.line - 1]![comment.column] !== '#') {
       wrong ??= `a comment that is not one: ${JSON.stringify(comment)}`;
     }
-    shown.push(comment);
+    // The one overlap there may be: a comment after the header of a block
+    // scalar, whose range goes on over the text below.
+    const block = blocks.get(comment.line);
+    if (!block || block.endLine === block.line || comment.column <= block.column) shown.push(comment);
   }
   let before = 0;
   for (const line of scan.unplacedLines) {
@@ -162,6 +167,52 @@ function brokenPromise(content: string, scan: YamlScan): string | null {
     }
     rest += text[i]!.slice(end);
     if (/[\p{L}\p{N}]/u.test(rest.replace(/[!&]\S*/g, ''))) return `line ${i + 1} is neither read nor reported: ${rest.trim()}`;
+  }
+  return misplacedUnderRefused(text, scan);
+}
+
+/** What PyYAML ends a line at, besides `\n` and `\r\n`. */
+const ODD_BREAK = /[\r\u0085\u2028\u2029]/;
+
+/**
+ * Whether a line ends by opening something for the lines under it: a key's
+ * colon, or the header of a block scalar. This looks at the text alone, and
+ * where a hash might be in quotes it says no.
+ */
+function opensLinesUnder(line: string): boolean {
+  const last = line.split(ODD_BREAK).filter((part) => part.trim()).pop() ?? '';
+  const written = last.replace(/(^|[ \t])#.*$/, '').trimEnd();
+  return /:$/.test(written) || /[:-][ \t]+([!&]\S*[ \t]+)*[|>]([+-][1-9]?|[1-9][+-]?)?$/.test(written);
+}
+
+/**
+ * Two promises that can be checked without knowing how the text was read: a
+ * line with an odd line break is reported, and so are the lines indented under
+ * a reported line that opens something.
+ */
+function misplacedUnderRefused(text: string[], scan: YamlScan): string | null {
+  const unplaced = new Set(scan.unplacedLines);
+  // A line inside a value that was read opens nothing.
+  const inside = new Set<number>();
+  visit(scan, ({ kind, range, ...node }) => {
+    if (kind === 'scalar' || ('flow' in node && node.flow)) {
+      if (range.endLine > range.line) for (let line = range.line; line <= range.endLine; line++) inside.add(line);
+    }
+  });
+  const indentOf = (line: string): number => /^\ufeff?( *)/.exec(line)![1]!.length;
+  /** A tab in the indentation makes a line deeper than any other. */
+  const isUnder = (line: string, indent: number): boolean => indentOf(line) > indent || /^\ufeff? *\t/.test(line);
+  let under = Infinity;
+  for (let i = 0; i < text.length; i++) {
+    const line = text[i]!;
+    const isReported = unplaced.has(i + 1);
+    if (ODD_BREAK.test(line) && !isReported) return `line ${i + 1} has an odd line break and is not reported`;
+    if (/^[ \t]*$/.test(line)) continue;
+    if (under === Infinity) {
+      // Nothing refused is open above.
+    } else if (/^\ufeff?(---|\.\.\.)([ \t]|$)/.test(line) || !isUnder(line, under)) under = Infinity;
+    else if (!isReported) return `line ${i + 1} is under a refused line and is not reported: ${line}`;
+    if (under === Infinity && isReported && !inside.has(i + 1) && opensLinesUnder(line)) under = indentOf(line);
   }
   return null;
 }
@@ -764,6 +815,38 @@ describe('text that cannot be read', () => {
     }
   });
 
+  it('nor when a line that is refused opens something, wherever it stands', () => {
+    const next = random(23);
+    const pick = <T>(from: T[]): T => from[Math.floor(next() * from.length)]!;
+    /** What stands before the refused line, and the indentation of a key there. */
+    const before: Array<[string, number]> = [
+      ['- name: x', 2], ['- vars:', 2], ['a: 1', 0], ['a:\n  b: 1', 2], ['a:\n  b:', 2], ['a:\n  b:', 0], ['a:\n- b\n- c:', 2],
+    ];
+    const refusals = ['{{ x }}_y: ', 'msg: a: ', '"a" b: ', '@a: ', '? a: '];
+    const openers = ['', '# note', '|', '>-', '|2 # note', '!vault |', '&a >+', '"start', "'start", '[a,', '{ a: 1,'];
+    const under = ['# token dummy', 'password: dummy', '- item: dummy', 'dummy words', '- dummy', 'k: |', ''];
+    for (let round = 0; round < 1500; round++) {
+      const [start, indent] = pick(before);
+      const opener = pick(openers);
+      const refused = ' '.repeat(indent) + pick(refusals) + opener;
+      const body = Array.from({ length: 1 + Math.floor(next() * 4) }, () => ' '.repeat(indent + 1 + Math.floor(next() * 5)) + pick(under));
+      const after = ' '.repeat(indent) + 'after: 1';
+      const content = lines(start, refused, ...body, after);
+      const scan = scanYaml(content);
+      const said = JSON.stringify(content);
+      expect(brokenPromise(content, scan), said).toBeNull();
+      const first = start.split('\n').length + 1;
+      const isBlank = (line: number): boolean => line > first && !body[line - first - 1]!.trim();
+      const lost = [refused, ...body].map((_, i) => first + i).filter((line) => !isBlank(line));
+      expect(scan.unplacedLines, said).toEqual(expect.arrayContaining(lost));
+      expect(scan.comments, said).toEqual([]);
+      // What a quote or a bracket left open costs further down is not promised.
+      if (/^["'[{]/.test(opener)) continue;
+      expect(scan.unplacedLines.filter((line) => !isBlank(line) || line > first + body.length), said).toEqual(lost);
+      expect(scan.documents.map(plain), said).toEqual(readAll(lines(start, after)));
+    }
+  });
+
   it('never makes a tree too deep to walk', () => {
     for (const opening of ['[', '{a: ', '- ', '? ', '[{a: ']) {
       const content = opening.repeat(50_000) + 'dummy\n';
@@ -771,6 +854,234 @@ describe('text that cannot be read', () => {
     }
     const closed = '['.repeat(50_000) + 'dummy' + ']'.repeat(50_000);
     expect(brokenPromise(closed, scanYaml(closed))).toBeNull();
+  });
+});
+
+describe('what a refused line opens', () => {
+  /** The lines reported, the comments and the documents, once the promises are checked. */
+  function outcome(content: string): { unplaced: number[]; comments: string[]; documents: unknown[] } {
+    const scan = scanYaml(content);
+    expect(brokenPromise(content, scan)).toBeNull();
+    return {
+      unplaced: scan.unplacedLines,
+      comments: scan.comments.map((range) => covered(content, range)),
+      documents: scan.documents.map(plain),
+    };
+  }
+
+  it.each([
+    ['a templated key', '{{ app }}.conf: |'],
+    ['a second colon', 'shell: echo foo: |'],
+    ['a folded one', 'shell: echo foo: >-'],
+    ['an indentation and a comment in the header', 'shell: echo foo: |2- # why'],
+    ['a vault value', '{{ app }}_password: !vault |'],
+  ])('takes the text of a block scalar with it: %s', (_name, refused) => {
+    expect(outcome(lines('- name: x', `  ${refused}`, '    # token dummy', '    a b', '    password: dummy', '  after: 1')))
+      .toEqual({ unplaced: [2, 3, 4, 5], comments: [], documents: [[{ name: 'x', after: '1' }]] });
+  });
+
+  it.each([
+    ['a double quote', '{{ app }}: "start', '    password: dummy"'],
+    ['a single quote', "msg: a: 'start", "    password: dummy'"],
+    ['a bracket', 'msg: a: [x,', '    password: dummy ]'],
+    ['a brace', '{{ app }}: { x: 1,', '    password: dummy }'],
+  ])('takes the lines under an open quote or bracket with it: %s', (_name, refused, last) => {
+    const { unplaced, comments, documents } = outcome(lines('- name: x', `  ${refused}`, '    # token dummy', last, '---', 'b: 1'));
+    expect({ unplaced, comments, documents }).toEqual({ unplaced: [2, 3, 4], comments: [], documents: [[{ name: 'x' }], { b: '1' }] });
+  });
+
+  it('takes nothing when it only looks as if it opened something', () => {
+    // A pipe that ends a plain value, a quote inside a word, a header in a comment.
+    expect(read(lines('- shell: echo foo |', '    grep b', '  after: 1'))).toEqual([{ shell: 'echo foo | grep b', after: '1' }]);
+    for (const refused of ["msg: note: don't", 'msg: a: b # c: |', 'msg: a: "b"', 'msg: a: [b]']) {
+      expect(outcome(lines('- name: x', `  ${refused}`, '  after: 1', '  # note')), refused)
+        .toMatchObject({ unplaced: [2], documents: [[{ name: 'x', after: '1' }]] });
+    }
+  });
+
+  it('takes the lines under it with it when a tab indents it', () => {
+    for (const opener of ['shell: |', 'shell: !vault >-', 'settings:']) {
+      expect(outcome(lines('- name: x', `\t${opener}`, '    # token dummy', '\t  # another', '    password: dummy', '- next: 1')), opener)
+        .toEqual({ unplaced: [2, 3, 4, 5], comments: [], documents: [[{ name: 'x' }, { next: '1' }]] });
+    }
+    expect(outcome(lines('- name: x', '\tmsg: "start', '    # token dummy', '    password: dummy"', '---', 'b: 1')))
+      .toEqual({ unplaced: [2, 3, 4], comments: [], documents: [[{ name: 'x' }], { b: '1' }] });
+  });
+
+  it('takes only the line itself when a tab indents it and it opens nothing', () => {
+    expect(outcome(lines('- name: x', '\tshell: y', '  # note', '  after: 1')))
+      .toEqual({ unplaced: [2], comments: ['# note'], documents: [[{ name: 'x', after: '1' }]] });
+  });
+
+  it('takes the children of a key with it, and gives them to no other key', () => {
+    for (const key of ['{{ env }}_settings:', '{{ env }}_settings: # note', 'msg: careful:']) {
+      expect(outcome(lines('- vars:', `  ${key}`, '    password: x', '    deep:', '      - y', '  after: 1')), key)
+        .toEqual({ unplaced: [2, 3, 4, 5], comments: [], documents: [[{ vars: null, after: '1' }]] });
+    }
+  });
+
+  it('takes the items beside a key with it too', () => {
+    expect(outcome(lines('- vars:', '  {{ env }}_list:', '  - password: x', '    user: y', '  after: 1')))
+      .toEqual({ unplaced: [2, 3, 4], comments: [], documents: [[{ vars: null, after: '1' }]] });
+    expect(outcome(lines('a:', '- b', '{{ c }}:', '- dummy', '- dummy', 'd: 1')))
+      .toEqual({ unplaced: [3, 4, 5], comments: [], documents: [{ a: ['b'], d: '1' }] });
+  });
+
+  it('leaves a value to its key past the statement of a template', () => {
+    expect(outcome(lines('- vars:', '  {% if x %}', '    password: x', '{% endif %}', '  after: 1')))
+      .toEqual({ unplaced: [2, 4], comments: [], documents: [[{ vars: { password: 'x' }, after: '1' }]] });
+    expect(outcome(lines('a:', '{% if x %}', '- b', '{% endif %}', '- c')))
+      .toEqual({ unplaced: [2, 4], comments: [], documents: [{ a: ['b', 'c'] }] });
+  });
+
+  it('takes the text of a block scalar in a place where no key can be', () => {
+    expect(outcome(lines('- a: 1', ' k: |', '    secret: x', '    # dummy', '- b: 2')))
+      .toEqual({ unplaced: [2, 3, 4], comments: [], documents: [[{ a: '1' }, { b: '2' }]] });
+  });
+});
+
+describe('a refused line that starts with a dash', () => {
+  function outcome(content: string): { unplaced: number[]; documents: unknown[] } {
+    const scan = scanYaml(content);
+    expect(brokenPromise(content, scan)).toBeNull();
+    return { unplaced: scan.unplacedLines, documents: scan.documents.map(plain) };
+  }
+
+  it('ends the item before it, and holds nothing', () => {
+    expect(outcome(lines('- name: one', '  shell: y', '- name: a: b', '  shell: x', '  vars:', '    c: 1', '- name: two')))
+      .toEqual({ unplaced: [3, 4, 5, 6], documents: [[{ name: 'one', shell: 'y' }, null, { name: 'two' }]] });
+  });
+
+  it('does so beside the key that holds the sequence, and in one inside another', () => {
+    expect(outcome(lines('tasks:', '- name: one', '- {{ name }}: b', '  shell: x', 'roles:', '- c')))
+      .toEqual({ unplaced: [3, 4], documents: [{ tasks: [{ name: 'one' }, null], roles: ['c'] }] });
+    expect(outcome(lines('- name: one', '  loop:', '    - a', '    - b: c: d', '      e: 1', '    - f', '  shell: y', '- g')))
+      .toEqual({ unplaced: [4, 5], documents: [[{ name: 'one', loop: ['a', null, 'f'], shell: 'y' }, 'g']] });
+  });
+
+  it('does so as the first item, whose keys are not given to the key above', () => {
+    expect(outcome(lines('- name: a: b', '  shell: x', '- name: two')))
+      .toEqual({ unplaced: [1, 2], documents: [[null, { name: 'two' }]] });
+    expect(outcome(lines('- hosts: all', '  tasks:', '    - name: a: b', '      shell: x', '    - name: two', '  roles:', '    - c')))
+      .toEqual({ unplaced: [3, 4], documents: [[{ hosts: 'all', tasks: [null, { name: 'two' }], roles: ['c'] }]] });
+  });
+
+  it('is no item where none can stand', () => {
+    expect(outcome(lines('a: 1', '- b: c: d', 'e: 1'))).toEqual({ unplaced: [2], documents: [{ a: '1', e: '1' }] });
+  });
+
+  it('is not what a quoted colon makes', () => {
+    expect(outcome(lines('- name: one', '- name: "a: b"', '  shell: x')))
+      .toEqual({ unplaced: [], documents: [[{ name: 'one' }, { name: 'a: b', shell: 'x' }]] });
+  });
+});
+
+describe('a line break that only Ansible sees', () => {
+  const BREAKS: Array<[string, string]> = [['a lone CR', '\r'], ['U+0085', '\u0085'], ['U+2028', '\u2028'], ['U+2029', '\u2029']];
+
+  it.each(BREAKS)('costs its line, whatever it is in: %s', (_name, end) => {
+    for (const line of [
+      `# rotate monthly${end}db_password: dummy`,
+      `x: 1 # note${end}db_password: dummy`,
+      `x: 1${end}db_password: dummy`,
+      `x: "a${end}db_password: dummy"`,
+      `x: [a, b${end}]`,
+      `x${end}y: 1`,
+      `x: &a${end}b 1`,
+    ]) {
+      const content = lines('a: 1', line, 'b: 2');
+      const scan = scanYaml(content);
+      expect(scan.unplacedLines, JSON.stringify(line)).toEqual([2]);
+      expect(scan.comments.filter((range) => ODD_BREAK.test(covered(content, range))), JSON.stringify(line)).toEqual([]);
+      expect(plain(at(scan, 'a'))).toBe('1');
+      expect(plain(at(scan, 'b'))).toBe('2');
+    }
+  });
+
+  it.each(BREAKS)('costs a line of a block scalar: %s', (_name, end) => {
+    const scan = scanYaml(lines('a: |', `  x${end}db_password: dummy`, 'b: 2'));
+    expect(scan.unplacedLines).toContain(2);
+    expect(plain(at(scan, 'b'))).toBe('2');
+  });
+
+  it.each(BREAKS)('takes with its line what the text after it opens: %s', (_name, end) => {
+    for (const line of [`# rotate monthly${end}db_password: |`, `x: 1${end}settings:`]) {
+      const scan = scanYaml(lines('a:', line, '  # token dummy', '  password: dummy', 'b: 2'));
+      expect(scan.unplacedLines, JSON.stringify(line)).toEqual([2, 3, 4]);
+      expect(scan.comments).toEqual([]);
+      expect(scan.documents.map(plain)).toEqual([{ a: null, b: '2' }]);
+    }
+  });
+
+  it('is not the CR of a CRLF', () => {
+    expect(readAll('# one\r\na: 1 # two\r\nb: "c\r\n  d"\r\n')).toEqual([{ a: '1', b: 'c d' }]);
+  });
+
+  it('is a CR before a CRLF', () => {
+    expect(scanYaml('a: 1\r\r\nb: 2\r\n').unplacedLines).toEqual([1]);
+  });
+});
+
+describe('text that broke the scanner once', () => {
+  it('stops at a quote left open in a bracket', () => {
+    expect(scanYaml('a: ["x').unplacedLines).toEqual([1]);
+    expect(scanYaml(lines("a: {b: 'x", '  c', '---', 'd: 1')).unplacedLines).toEqual([1, 2]);
+  });
+
+  it('refuses a tag, an anchor or an alias that something has run into', () => {
+    for (const line of ['a: &b\rase', 'a: &1\u2028b', 'a: !vault"x"', "a: !vault'x'", '{ &name: curl }', 'a: [!unsafe:, g]', '- *ping:']) {
+      const content = lines(line);
+      const scan = scanYaml(content);
+      expect(scan.unplacedLines, JSON.stringify(line)).toEqual([1]);
+      expect(brokenPromise(content, scan), JSON.stringify(line)).toBeNull();
+    }
+    expect(read(lines('- { &name k: curl }', '- [!unsafe x, g]', '- *ping'))).toEqual([{ k: 'curl' }, ['x', 'g'], '*ping']);
+  });
+
+  it('reads what follows a document marker on its line', () => {
+    const content = lines('--- z', '--- # last', 'a: 1');
+    expect(readAll(content)).toEqual(['z', { a: '1' }]);
+    expect(scanYaml(content).comments).toEqual([{ line: 2, column: 4, endLine: 2, endColumn: 10 }]);
+  });
+
+  it('gives the anchor before a key to the key, and its column to the mapping', () => {
+    const inItem = lines('- &x a: 1', '  b: 2');
+    expect(read(inItem)).toEqual([{ a: '1', b: '2' }]);
+    expect(keyAt(scanYaml(inItem), 0, 'a')).toMatchObject({ anchor: 'x', range: { line: 1, column: 5, endLine: 1, endColumn: 6 } });
+    const below = lines('a:', ' &a b:', '    c: 1', ' d: 2');
+    expect(read(below)).toEqual({ a: { b: { c: '1' }, d: '2' } });
+    expect(keyAt(scanYaml(below), 'a', 'b').anchor).toBe('a');
+  });
+
+  it('takes no text without indentation into a block scalar at the top', () => {
+    const content = lines('>-', '# two');
+    const scan = scanYaml(content);
+    expect(scan.unplacedLines).toEqual([]);
+    expect(scan.documents).toMatchObject([{ style: 'folded', text: '' }]);
+    expect(scan.comments).toEqual([{ line: 2, column: 0, endLine: 2, endColumn: 5 }]);
+    expect(read(lines('>-', '  # two'))).toBe('# two');
+  });
+
+  it('reads a pair in a sequence in brackets as a mapping', () => {
+    const scan = scanYaml(lines('[a: b, c]'));
+    expect(scan.unplacedLines).toEqual([]);
+    expect(scan.documents.map(plain)).toEqual([[{ a: 'b' }, 'c']]);
+    expect(at(scan, 0)).toMatchObject({ kind: 'mapping', range: { line: 1, column: 1, endLine: 1, endColumn: 5 } });
+  });
+
+  it('puts a comment after the header of a block scalar inside its range', () => {
+    const content = lines('a: | # c', '  x');
+    const scan = scanYaml(content);
+    expect(at(scan, 'a').range).toEqual({ line: 1, column: 3, endLine: 2, endColumn: 3 });
+    expect(scan.comments).toEqual([{ line: 1, column: 5, endLine: 1, endColumn: 8 }]);
+    expect(brokenPromise(content, scan)).toBeNull();
+    // The check lets nothing else overlap: not a comment inside the text, nor one on another scalar.
+    const lying = (line: number, column: number, endColumn: number): YamlScan =>
+      ({ ...scan, comments: [...scan.comments, { line, column, endLine: line, endColumn }] });
+    const hashed = lines('a: | # c', '  # x');
+    expect(brokenPromise(hashed, { ...scanYaml(hashed), comments: lying(2, 2, 5).comments })).toMatch('two ranges');
+    const quoted = lines('a: "b # c"');
+    expect(brokenPromise(quoted, { ...scanYaml(quoted), comments: [{ line: 1, column: 6, endLine: 1, endColumn: 10 }] })).toMatch('two ranges');
   });
 });
 
@@ -782,6 +1093,10 @@ describe('the time a large file takes', () => {
   const fill = (unit: string, size: number): string => unit.repeat(Math.ceil(size / unit.length));
   /** Levels of keys, each deeper than the last, over and over. */
   const stairs = lines(...Array.from({ length: 40 }, (_, i) => `${' '.repeat(i)}k${i}:`)).trimEnd() + ' end\n';
+
+  /** The same text on each line, indented one space more than on the last. */
+  const deeper = (text: string, size: number): string =>
+    lines(...Array.from({ length: Math.floor(Math.sqrt(2 * size)) }, (_, i) => ' '.repeat(i) + text));
 
   const SHAPES: Record<string, (size: number) => string> = {
     'tasks one after another': (size) =>
@@ -803,6 +1118,18 @@ describe('the time a large file takes', () => {
     'a bracket left open on each line': (size) => fill('- [word, { a: b\n', size),
     'a quote left open in a bracket on each line': (size) => fill('- [word, "a\n- b\n', size),
     'empty lines': (size) => 'a:\n' + fill('\n  \n', size) + '  b: 1\n',
+    // The next three are smaller: at full size, one that is quadratic takes minutes.
+    'spaces after a long line in brackets': (size) => 'a: [' + fill('x,', size / 20) + ' '.repeat(size / 20) + '\n]\n',
+    'spaces after quotes in brackets': (size) => 'a: [' + fill('"x",', size / 20) + ' '.repeat(size / 20) + '\n]\n',
+    'spaces after a long line in braces': (size) => 'a: {' + fill('x: y,', size / 20) + ' '.repeat(size / 20) + '\n}\n',
+    'spaces after keys and comments': (size) => fill(`a: b${' '.repeat(200)}\n"c": 'd' # e${' '.repeat(200)}\n`, size),
+    'a bracket left open after each key': (size) => fill('k: [a,\n', size),
+    'brackets left open and closed in turn': (size) => 'a: [[[\n' + fill(']\n  b: [[[\n', size),
+    'lines each one space deeper': (size) => deeper('k:', size),
+    'refused lines each one space deeper': (size) => deeper('{{ k }}: |', size),
+    'refused keys each one space deeper': (size) => deeper('{{ k }}:', size),
+    'quotes left open each one space deeper': (size) => deeper('{{ k }}: "x', size),
+    'refused lines that open something': (size) => fill('{{ k }}: |\n  a: b\n{{ k }}:\n- c\n- d: e: f\n  g: 1\n', size),
     'comments and markers': (size) => fill('# word\n---\n&a !b\n', size),
   };
 
