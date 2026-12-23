@@ -181,7 +181,7 @@ export function evidenceOf(entries: readonly YamlEntry[]): Evidence {
     }
     if (KNOWN_MODULES.has(key)) {
       knownModule = true;
-      if (hasArguments(value)) onlyDataWords = false;
+      if (hasArguments(key, value)) onlyDataWords = false;
     } else if (TELLING_TASK_KEYWORDS.has(key)) {
       tellingKeyword = true;
     } else {
@@ -194,7 +194,12 @@ export function evidenceOf(entries: readonly YamlEntry[]): Evidence {
   return knownModule || tellingKeyword ? 'likely' : evidence;
 }
 
-/** Whether a value is a module's arguments: a mapping, or a text with `key=value`. */
-function hasArguments(value: YamlNode | null): boolean {
-  return value?.kind === 'mapping' || (value?.kind === 'scalar' && /(?:^|\s)\w+=/.test(value.text));
+/** Modules whose text is a command, where `NAME=value` may be the shell's. */
+const FREE_FORM_MODULES: ReadonlySet<string> = new Set(['command', 'raw', 'script', 'shell']);
+
+/** Whether a value is the module's arguments: a mapping, or a text with one of its `key=value`. */
+function hasArguments(module: string, value: YamlNode | null): boolean {
+  if (value?.kind !== 'scalar') return value?.kind === 'mapping';
+  const argument = FREE_FORM_MODULES.has(module) ? /(?:^|\s)(?:chdir|creates|executable|removes)=/ : /(?:^|\s)\w+=/;
+  return argument.test(value.text);
 }
