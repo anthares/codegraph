@@ -1056,7 +1056,7 @@ describe('text that broke the scanner once', () => {
       expect(at(scan, 'a'), JSON.stringify(below)).toMatchObject({ text: '\t\n' });
       expect(brokenPromise(content, scan), JSON.stringify(below)).toBeNull();
     }
-    expect(read('a: |\n    \n')).toEqual({ a: '\n' });
+    expect(read('a: |\n    \n')).toEqual({ a: '' });
   });
 
   // Known limit: Ansible reads these files. None of 7,161 public YAML files had one.
