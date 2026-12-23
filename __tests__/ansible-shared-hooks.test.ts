@@ -733,6 +733,19 @@ describe('a flow query holding Ansible names of several words', () => {
     expect(namesIn(resolveNamedTokens(cg, query).named.values())).not.toContain('Configure web servers');
   });
 
+  it('keeps the definitions code has of a name that many roles have too', async () => {
+    const files: Files = { ...SERVER };
+    for (const dir of ['a', 'b', 'c']) files[`${dir}/main.js`] = `function main() {\n  return ${dir}Run();\n}\nfunction ${dir}Run() {}\n`;
+    const definitions = (cg: CodeGraph): string[] =>
+      [...resolveNamedTokens(cg, 'main aRun').named.values()].filter((n) => n.name === 'main' && n.language !== 'yaml').map((n) => n.filePath).sort();
+    const alone = definitions((await index(files)).cg);
+    expect(alone).toEqual(['a/main.js', 'b/main.js', 'c/main.js']);
+    for (const name of ['web', 'db', 'cache', 'proxy']) {
+      files[`roles/${name}/tasks/main.yml`] = ansibleFile('---\n- name: Run\n  ansible.builtin.command: "true"\n', role(name, roleEntryRef(name, 'tasks', 'main')), run('main'));
+    }
+    expect(definitions((await index(files)).cg)).toEqual(alone);
+  });
+
   it('makes no more lookups for a query of ten thousand words than for one of a thousand', async () => {
     const { cg } = await index({ ...WEB, ...SERVER });
     const words = (count: number): string => Array.from({ length: count }, (_, i) => `word${i}`).join(' ');
@@ -959,6 +972,16 @@ inEachMode('a role that a sync adds nearer', () => {
     expect(rows<{ name: string }>(root, "SELECT name FROM nodes WHERE file_path = 'roles/web/tasks/main.yml'").map((n) => n.name))
       .toEqual(expect.arrayContaining(['main', 'setup']));
     expect(calls()).toEqual(before);
+  });
+
+  it('is not re-opened by a function of its name that code adds', async () => {
+    const { root, cg } = await index(FAR_ROLE);
+    const toRole = () => edges(root).filter((e) => e.sourceFile === 'apps/web/site.yml').map((e) => [e.id, e.text]);
+    const before = toRole();
+    expect(before.map(([, text]) => text)).toEqual(FAR);
+    write(root, { 'app/common.js': 'export function common() {}\n' });
+    await cg.sync();
+    expect(toRole()).toEqual(before);
   });
 
   it('gives the reference back when it is removed', async () => {
