@@ -98,8 +98,8 @@ export type YamlNode = YamlScalar | YamlAlias | YamlMapping | YamlSequence;
 /**
  * Reading stops at the first line that cannot be read, and starts again at the
  * next document marker: a line that starts with `---` or `...`, with nothing or
- * white space after it. Ansible refuses such a file whole, and a guess at what
- * the lines below belong to could show a secret or link the wrong task.
+ * white space after it. A guess at what the lines below belong to could show a
+ * secret or link the wrong task.
  */
 export interface YamlScan {
   /**
@@ -134,6 +134,12 @@ export interface YamlScan {
    *   unreadable after the marker are refused. So may be anything nested more
    *   than 64 levels deep; the tree is never deeper than 256, so it can be
    *   walked by recursion.
+   *
+   * Ansible refuses most such files whole. Known limit: it does read a few valid
+   * forms that are refused here, which are a directive, an explicit `? key`, an
+   * alias or a collection as a key, a value on the line below its key and no
+   * deeper (a sequence aside), one of those odd line breaks inside quotes or the
+   * text of a block scalar, and very deep nesting.
    */
   unplacedLines: number[];
 }

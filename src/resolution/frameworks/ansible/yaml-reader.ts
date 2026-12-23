@@ -9,8 +9,9 @@
  * Every line is read once, then, or twice when a quote or a bracket that is
  * never closed read it first: the cost is in proportion to the text.
  *
- * Where YAML's rules and what Ansible accepts differ, this follows PyYAML,
- * which is what Ansible reads its files with.
+ * Where YAML's rules and what Ansible accepts differ, this follows PyYAML and
+ * libyaml, which are what Ansible reads its files with. The few valid forms that
+ * are refused all the same are listed at `unplacedLines` in `yaml-scanner.ts`.
  */
 
 import {
@@ -233,7 +234,7 @@ export class YamlReader {
     return (text.startsWith('---', margin) || text.startsWith('...', margin)) && isWhiteOrEnd(text, margin + 3);
   }
 
-  /** Whether white space other than spaces indents a line. YAML forbids it, as how deep it reaches is unclear. */
+  /** Whether a tab is in the white space that starts a line. No key or item may stand after one. */
   private isTabbed(line: number): boolean {
     return this.firsts[line]! > this.marginOf(line) + this.indents[line]!;
   }
@@ -516,7 +517,7 @@ export class YamlReader {
       if (!this.mayRunOn(next) || this.indents[next]! <= holder) break;
       const text = this.lines[next]!;
       const from = this.firsts[next]!;
-      if (text[from] === '#' || this.isTabbed(next)) break;
+      if (text[from] === '#') break;
       const stop = plainStop(text, from, false);
       // A key cannot stand there, so the scalar ends above it.
       if (text[stop] === ':') break;
@@ -572,16 +573,10 @@ export class YamlReader {
       this.readComment();
     }
 
-    // The indentation of the text is given from that of the holder, or is that
-    // of its first line, or of a blank one above it that is longer. It is never
-    // none, even at the top. The last two are PyYAML's ways.
+    // Text with no indentation is never read, even at the top: PyYAML does not.
     const least = Math.max(holder, 0);
     const given = /[1-9]/.exec(header);
-    const first = this.nextWritten(line);
-    let indent = least + Number(given?.[0] ?? 0);
-    if (!given && this.mayRunOn(first)) {
-      for (let i = line + 1; i <= first; i++) indent = Math.max(indent, this.indents[i]!);
-    }
+    let indent = given ? least + Number(given[0]) : this.widestIndent(line + 1);
     if (indent <= least) indent = Infinity;
     // The lines before `end` belong to the scalar, blank ones after its text too.
     let end = line + 1;
@@ -594,6 +589,22 @@ export class YamlReader {
     const text = this.blockText(line + 1, end, indent, header);
     const range = rangeOf(line, column, this.line, this.line > line ? this.column : headerEnd);
     return scalar(header[0] === '|' ? 'literal' : 'folded', text, range);
+  }
+
+  /**
+   * The indentation of a block scalar whose header gives none: the most spaces
+   * that start a line from `line` on, up to the first that holds anything else.
+   * A tab is something else, so a line of white space can be the text.
+   */
+  private widestIndent(line: number): number {
+    let widest = 0;
+    for (; line < this.lines.length; line++) {
+      const isSpaces = this.isBlank(line) && !this.isTabbed(line);
+      if (!isSpaces && !this.mayRunOn(line)) break;
+      widest = Math.max(widest, this.indents[line]!);
+      if (!isSpaces) break;
+    }
+    return widest;
   }
 
   /** The string that a block scalar's lines make: unindented, folded for `>`, its end as the header says. */
