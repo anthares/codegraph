@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { CodeGraph } from '../src';
 import { getFrameworkResolver } from '../src/resolution/frameworks';
 import { ansibleResolver } from '../src/resolution/frameworks/ansible';
-import { classify } from '../src/resolution/frameworks/ansible/classify';
+import { classify, readAnsibleFile } from '../src/resolution/frameworks/ansible/classify';
 import {
   ANSIBLE_REF_PREFIX,
   includeRef,
@@ -941,7 +941,8 @@ describe('ansible items with a key no Ansible key looks like', () => {
   // The same words where they are no key of the item.
   readsAs([
     ['playbook', 'site.yml', '- name: eu\n  # tls/secret: x\n  hosts: web\n'],
-    ['playbook', 'site.yml', '- name: eu\n    tls/secret: x\n  hosts: web\n'],
+    // No YAML, so Ansible refuses the file.
+    ['none', 'site.yml', '- name: eu\n    tls/secret: x\n  hosts: web\n'],
     ['playbook', 'site.yml', '- name: "eu\n  tls/secret: x"\n  hosts: web\n'],
     ['playbook', 'site.yml', '- hosts: web\n  vars:\n    tls/secret: x\n'],
     ['playbook', 'site.yml', '- { hosts: web, vars: { tls/secret: x } }\n'],
@@ -1112,9 +1113,9 @@ describe('what the review of the last fixes found', () => {
     expect(classify('site.yml', '- {name: &x, tls/secret: x, hosts: all}\n')).toBe('none');
   });
 
-  it('a tag that touches one is refused, as Ansible refuses the file, and hides no play before it', () => {
-    expect(classify('site.yml', '- {name: !x, hosts: all, roles: [web]}\n')).toBe('none');
-    expect(classify('site.yml', '- hosts: web\n  roles: [web]\n- {hosts: all, vars: !!null}\n')).toBe('playbook');
+  // libyaml, which Ansible uses when it is there, reads this; PyYAML's own parser does not.
+  it('nor does a tag that touches a comma', () => {
+    expect(classify('site.yml', '- {name: !x, hosts: all, roles: [web]}\n')).toBe('playbook');
   });
 
   it('files at the root and under ansible folders leave reads for the others', () => {
@@ -1130,5 +1131,26 @@ describe('what the review of the last fixes found', () => {
     ['a nested quoted text that looks like a key', '- hosts: all\n  vars:\n    a: "x\n  tls/secret: y"\n  tasks: []\n'],
   ])('is still a play: %s', (_what, content) => {
     expect(classify('site.yml', content)).toBe('playbook');
+  });
+});
+
+describe('a file read through the YAML scanner', () => {
+  readsAs([
+    ['playbook', 'site.yml', '[{hosts: all, roles: [web]}]\n'],
+    ['vars', 'group_vars/all.yml', '{app_port: 80}\n'],
+    ['vars', 'group_vars/all.yml', '{}\n'],
+    // What stands before a line that cannot be read counts, if it says enough alone.
+    ['playbook', 'site.yml', '- hosts: all\n  roles: [web]\n- ] x\n'],
+    ['none', 'site.yml', '- hosts: all\n- ] x\n'],
+    ['none', 'site.yml', '- {{ x }}\n- hosts: all\n  roles: [web]\n'],
+    ['none', 'templates.yml', '{{- if .Values.x }}\n---\n- hosts: all\n  roles: [web]\n'],
+    ['none', 'all.yml', '- import_playbook: web.yml\n  foo-bar: x\n'],
+  ]);
+
+  it('is given to extraction with its tree', () => {
+    const file = readAnsibleFile('site.yml', PLAY);
+    expect(file).toMatchObject({ path: 'site.yml', content: PLAY, kind: 'playbook' });
+    expect(file?.scan.documents).toHaveLength(1);
+    expect(readAnsibleFile('site.yml', PLAIN)).toBeNull();
   });
 });

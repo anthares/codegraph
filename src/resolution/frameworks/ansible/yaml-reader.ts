@@ -471,8 +471,6 @@ export class YamlReader {
       const word = this.readWord(inFlow);
       this.properties.push(rangeOf(this.line, from, this.line, this.column));
       if (!isName(word)) return undefined;
-      // Unlike an anchor, a tag takes the mark that touches it, and Ansible refuses most of what that gives.
-      if (word[0] === '!' && !isWhiteOrEnd(text, this.column)) return undefined;
       found = bothOf(found, word[0] === '!' ? { tag: word } : { anchor: word.slice(1) });
       if (!found) return undefined;
       this.skipWhite();
