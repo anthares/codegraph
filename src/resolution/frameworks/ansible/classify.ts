@@ -86,7 +86,10 @@ const MAY_HAVE_PLAY = /(?:hosts|import_playbook)["']?[ \t]*:|\\[xuU]/;
  *    task is enough; elsewhere one must also look like Ansible's, and more so
  *    where no folder says anything.
  *
- * Only the first document counts. Null stands for `none`.
+ * Only the first document counts. Where it was read in part, what is missing
+ * is never taken for absent: 2 rejects a manifest by either of its two keys, 5
+ * does not apply, and the last item is judged by `countItems`. Null stands for
+ * `none`.
  */
 function read(filePath: string, content: string, cut: boolean): { file: AnsibleFile; certain: boolean } | null {
   const { folder, inRole } = placeOf(filePath);
@@ -99,22 +102,24 @@ function read(filePath: string, content: string, cut: boolean): { file: AnsibleF
   const scan = scanYaml(content);
   const top = scan.documents[0];
   if (!top || scan.unplacedLines.includes(start.line)) return null;
+  const whole = isWhole(content, start, scan.unplacedLines, cut);
   const as = (kind: AnsibleFile['kind'], certain = false) => ({ file: { path: filePath, content, kind, scan }, certain });
 
   if (top.kind === 'mapping') {
     const has = (key: string) => top.entries.some((entry) => entry.key.text === key);
-    if (folder === 'vars') return has('apiVersion') && has('kind') ? null : as('vars');
+    if (folder === 'vars') {
+      const isManifest = whole ? has('apiVersion') && has('kind') : has('apiVersion') || has('kind');
+      return isManifest ? null : as('vars');
+    }
     if (folder !== 'meta' || !isMainFile(filePath) || !ROLE_META_KEYS.some(has)) return null;
     return as('meta', has('galaxy_info'));
   }
   if (top.kind !== 'sequence') return null;
 
-  const following = scan.documents[1]?.range.line ?? Infinity;
-  const stopped = scan.unplacedLines.some((line) => line > start.line && line < following);
-  const items = countItems(top.items, !stopped && !(cut && following === Infinity));
+  const items = countItems(top.items, whole, inRole && (folder === 'tasks' || folder === 'handlers'));
   if (items.hasPlay) return as('playbook', true);
   if (takesMapping) return null;
-  if (folder === null && items.includes > 0 && items.includes === items.total) return as('playbook');
+  if (whole && folder === null && items.includes > 0 && items.includes === items.total) return as('playbook');
   if (items.tasks <= items.others) return null;
   const certain = items.evidence === 'certain';
   const enough = folder === null ? certain : inRole || items.evidence !== 'none';
@@ -123,12 +128,24 @@ function read(filePath: string, content: string, cut: boolean): { file: AnsibleF
 
 const ROLE_META_KEYS = ['galaxy_info', 'dependencies', 'allow_duplicates', 'argument_specs'];
 
-/**
- * The line, from 1, where the first value starts, past comments, directives
- * and markers, and whether that value may be a list: only a `-`, a `[`, or a
- * tag or an anchor before them can start one. Null when there is no value.
- */
-function findStart(text: string): { line: number; mayBeList: boolean } | null {
+interface Start {
+  /** The line of the first value, from 1, and the offset of the line after it. */
+  line: number;
+  next: number;
+  /** Whether that value may be a list: only a `-`, a `[`, or a tag or an anchor before them can start one. */
+  mayBeList: boolean;
+}
+
+/** `---` or `...` at the start of a line, with nothing or white space after it. */
+const MARKER = /(?:---|\.\.\.)(?=[ \t]|\r?\n|\r?$)/y;
+
+function isMarker(text: string, at: number): boolean {
+  MARKER.lastIndex = at;
+  return MARKER.test(text);
+}
+
+/** Where the first value starts, past comments, directives and markers. Null when there is none. */
+function findStart(text: string): Start | null {
   let line = 0;
   let next = 0;
   for (let start = text.charCodeAt(0) === 0xfeff ? 1 : 0; start < text.length; start = next) {
@@ -136,13 +153,30 @@ function findStart(text: string): { line: number; mayBeList: boolean } | null {
     const newline = text.indexOf('\n', start);
     next = newline < 0 ? text.length : newline + 1;
     let at = start;
-    if (/^(?:---|\.\.\.)(?!\S)/.test(text.slice(at, at + 4))) at += 3;
+    if (isMarker(text, at)) at += 3;
     else if (text[at] === '%') continue;
     while (text[at] === ' ' || text[at] === '\t' || text[at] === '\r') at++;
     if (at >= next || text[at] === '\n' || text[at] === '#') continue;
-    return { line, mayBeList: '-[&!'.includes(text[at]!) };
+    return { line, next, mayBeList: '-[&!'.includes(text[at]!) };
   }
   return null;
+}
+
+/**
+ * Whether the first document was read to its end: the marker after it, or the
+ * end of the file, comes before any line that could not be read.
+ */
+function isWhole(text: string, start: Start, unplacedLines: readonly number[], cut: boolean): boolean {
+  const stop = unplacedLines.find((line) => line > start.line) ?? (cut ? Infinity : null);
+  if (stop === null) return true;
+  let at = start.next;
+  for (let line = start.line + 1; line <= stop && at < text.length; line++) {
+    if (isMarker(text, at)) return true;
+    const newline = text.indexOf('\n', at);
+    if (newline < 0) break;
+    at = newline + 1;
+  }
+  return false;
 }
 
 interface ItemCount {
@@ -157,22 +191,26 @@ interface ItemCount {
   evidence: Evidence;
 }
 
-/** Counts a list's items by what they are. `complete` is false when the last one may go on past what was read. */
-function countItems(items: ReadonlyArray<YamlNode | null>, complete: boolean): ItemCount {
+/**
+ * Counts a list's items by what they are. When the list is not `whole`, its
+ * last item may go on past what was read, and could still be anything. It
+ * counts only for what no other key would change: as a play, or as a task
+ * `inTasksOfRole`, where a file is not another tool's.
+ */
+function countItems(items: ReadonlyArray<YamlNode | null>, whole: boolean, inTasksOfRole: boolean): ItemCount {
   const count: ItemCount = { hasPlay: false, total: 0, tasks: 0, includes: 0, others: 0, evidence: 'none' };
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
     const entries = item?.kind === 'mapping' ? item.entries : [];
-    const finished = complete || i < items.length - 1;
+    const finished = whole || i < items.length - 1;
     if (isPlay(entries, finished)) {
       count.hasPlay = true;
       break;
     }
-    // The rest of an unfinished item could make it anything.
-    if (!finished) break;
+    const actions = actionsOf(entries);
+    if (!finished && !(inTasksOfRole && actions === 1)) break;
     count.total++;
     if (item?.kind === 'alias') continue;
-    const actions = actionsOf(entries);
     if (actions !== 1) {
       if (actions !== 0 || !entries.some((entry) => isMergeKey(entry.key.text))) count.others++;
       continue;
@@ -180,7 +218,7 @@ function countItems(items: ReadonlyArray<YamlNode | null>, complete: boolean): I
     count.tasks++;
     if (entries.some(includesYaml)) count.includes++;
     if (count.evidence !== 'certain') {
-      const evidence = evidenceOf(entries.map((entry) => entry.key.text));
+      const evidence = evidenceOf(entries);
       if (evidence !== 'none') count.evidence = evidence;
     }
   }

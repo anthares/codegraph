@@ -3,6 +3,8 @@
  * module it runs, and any other key of a play is an error.
  */
 
+import type { YamlEntry, YamlNode } from './yaml-scanner';
+
 /** Keys a play and a task both take, or took in an older version. */
 const SHARED_KEYWORDS = [
   'any_errors_fatal', 'become', 'become_exe', 'become_flags', 'become_method', 'become_user',
@@ -106,7 +108,10 @@ const KNOWN_MODULES: ReadonlySet<string> = new Set([
   'win_service', 'win_shell', 'win_stat', 'win_template', 'win_unzip', 'win_updates', 'win_user',
 ]);
 
-/** Modules and task keywords that are ordinary words for data: `user` beside `sudo` is a list of users. */
+/**
+ * Modules and task keywords that are ordinary words for data: `user` beside
+ * `sudo` is a list of users, unless `user` is given a module's arguments.
+ */
 const DATA_WORDS: ReadonlySet<string> = new Set([
   'archive', 'command', 'cron', 'debug', 'fail', 'file', 'filesystem', 'find', 'git', 'group', 'hostname', 'include',
   'meta', 'mount', 'package', 'pause', 'ping', 'raw', 'replace', 'script', 'service', 'setup', 'shell', 'stat',
@@ -158,28 +163,38 @@ export function withoutBuiltinPrefix(module: string): string {
  */
 export type Evidence = 'none' | 'likely' | 'certain';
 
-export function evidenceOf(keys: readonly string[]): Evidence {
+export function evidenceOf(entries: readonly YamlEntry[]): Evidence {
   let knownModule = false;
   let tellingKeyword = false;
   let onlyDataWords = true;
   let evidence: Evidence = 'none';
-  for (const key of keys) {
+  for (const { key: { text: key }, value } of entries) {
     if (CERTAIN_TASK_KEYWORDS.has(key) || key.startsWith('with_')) return 'certain';
     const module = withoutBuiltinPrefix(key);
     if (module !== key || CERTAIN_MODULES.has(key)) return 'certain';
     if (key.includes('.')) {
       // Another tool's property can be dotted alike; beside a task keyword it is a module.
-      if (keys.some((other) => isTaskKeyword(other) && !isMergeKey(other))) return 'certain';
+      if (entries.some(({ key: { text: other } }) => isTaskKeyword(other) && !isMergeKey(other))) return 'certain';
       evidence = 'likely';
     } else if (key === 'block' || key === 'action') {
       evidence = 'likely';
     }
-    if (KNOWN_MODULES.has(key)) knownModule = true;
-    else if (TELLING_TASK_KEYWORDS.has(key)) tellingKeyword = true;
-    else continue;
+    if (KNOWN_MODULES.has(key)) {
+      knownModule = true;
+      if (hasArguments(value)) onlyDataWords = false;
+    } else if (TELLING_TASK_KEYWORDS.has(key)) {
+      tellingKeyword = true;
+    } else {
+      continue;
+    }
     onlyDataWords &&= DATA_WORDS.has(key);
   }
   // Either is a word another tool may use; it is not known to use both together.
   if (knownModule && tellingKeyword && !onlyDataWords) return 'certain';
   return knownModule || tellingKeyword ? 'likely' : evidence;
+}
+
+/** Whether a value is a module's arguments: a mapping, or a text with `key=value`. */
+function hasArguments(value: YamlNode | null): boolean {
+  return value?.kind === 'mapping' || (value?.kind === 'scalar' && /(?:^|\s)\w+=/.test(value.text));
 }
