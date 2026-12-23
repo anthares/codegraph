@@ -944,6 +944,23 @@ inEachMode('a role that a sync adds nearer', () => {
     expect(calls()).toEqual(before);
   });
 
+  it('leaves alone the calls code makes to a function named like a file entry or a task it brings', async () => {
+    const { root, cg } = await index({
+      ...FAR_ROLE,
+      'app/main.js': 'function main() {}\n\nfunction setup() {}\n\nexport function start() {\n  main();\n  setup();\n}\n',
+    });
+    const calls = () => edges(root).filter((e) => e.targetFile === 'app/main.js').map((e) => [e.id, e.text]);
+    const before = calls();
+    expect(before).toHaveLength(2);
+    write(root, {
+      'roles/web/tasks/main.yml': ansibleFile('---\n- name: setup\n  ansible.builtin.command: "true"\n', role('web', roleEntryRef('web', 'tasks', 'main')), run('main'), run('setup')),
+    });
+    await cg.sync();
+    expect(rows<{ name: string }>(root, "SELECT name FROM nodes WHERE file_path = 'roles/web/tasks/main.yml'").map((n) => n.name))
+      .toEqual(expect.arrayContaining(['main', 'setup']));
+    expect(calls()).toEqual(before);
+  });
+
   it('gives the reference back when it is removed', async () => {
     const { root, cg } = await index({ ...FAR_ROLE, 'apps/web/roles/common/tasks/main.yml': roleTasks('common', 'Install vim') });
     expect(roleOf(root)).toEqual(NEAR);
