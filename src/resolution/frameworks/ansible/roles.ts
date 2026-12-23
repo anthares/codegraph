@@ -7,9 +7,10 @@ import type {
   ResolvedRef,
   UnresolvedRef,
 } from '../../types';
+import type { AnsibleFile } from './classify';
 import type { AnsibleRef } from './references';
 
-export function extractRoleMeta(_filePath: string, _content: string): FrameworkExtractionResult {
+export function extractRoleMeta(_file: AnsibleFile): FrameworkExtractionResult {
   return { nodes: [], references: [] };
 }
 

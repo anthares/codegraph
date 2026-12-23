@@ -106,6 +106,14 @@ const KNOWN_MODULES: ReadonlySet<string> = new Set([
   'win_service', 'win_shell', 'win_stat', 'win_template', 'win_unzip', 'win_updates', 'win_user',
 ]);
 
+/** Modules and task keywords that are ordinary words for data: `user` beside `sudo` is a list of users. */
+const DATA_WORDS: ReadonlySet<string> = new Set([
+  'archive', 'command', 'cron', 'debug', 'fail', 'file', 'filesystem', 'find', 'git', 'group', 'hostname', 'include',
+  'meta', 'mount', 'package', 'pause', 'ping', 'raw', 'replace', 'script', 'service', 'setup', 'shell', 'stat',
+  'timezone', 'uri', 'user',
+  'loop', 'notify', 'sudo', 'until',
+]);
+
 /** `<<` merges keys from elsewhere, so it is neither a keyword nor a module. */
 const MERGE_KEY = '<<';
 
@@ -153,6 +161,7 @@ export type Evidence = 'none' | 'likely' | 'certain';
 export function evidenceOf(keys: readonly string[]): Evidence {
   let knownModule = false;
   let tellingKeyword = false;
+  let onlyDataWords = true;
   let evidence: Evidence = 'none';
   for (const key of keys) {
     if (CERTAIN_TASK_KEYWORDS.has(key) || key.startsWith('with_')) return 'certain';
@@ -165,10 +174,12 @@ export function evidenceOf(keys: readonly string[]): Evidence {
     } else if (key === 'block' || key === 'action') {
       evidence = 'likely';
     }
-    knownModule ||= KNOWN_MODULES.has(key);
-    tellingKeyword ||= TELLING_TASK_KEYWORDS.has(key);
+    if (KNOWN_MODULES.has(key)) knownModule = true;
+    else if (TELLING_TASK_KEYWORDS.has(key)) tellingKeyword = true;
+    else continue;
+    onlyDataWords &&= DATA_WORDS.has(key);
   }
   // Either is a word another tool may use; it is not known to use both together.
-  if (knownModule && tellingKeyword) return 'certain';
+  if (knownModule && tellingKeyword && !onlyDataWords) return 'certain';
   return knownModule || tellingKeyword ? 'likely' : evidence;
 }

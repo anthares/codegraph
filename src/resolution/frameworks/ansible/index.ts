@@ -16,7 +16,7 @@ import type {
   ResolvedRef,
   UnresolvedRef,
 } from '../../types';
-import { classify } from './classify';
+import { readAnsibleFile } from './classify';
 import { isAnsibleProject } from './detect';
 import { resolveInclude } from './includes';
 import { resolveModule } from './modules';
@@ -68,19 +68,19 @@ export const ansibleResolver: FrameworkResolver = {
     }
   },
 
-  /** Dispatches on `classify()`; nothing for a file that is `none`. */
+  /** Dispatches on the file's kind; nothing for one that is not Ansible's. */
   extract(filePath: string, content: string): FrameworkExtractionResult {
-    const kind = classify(filePath, content);
-    switch (kind) {
+    const file = readAnsibleFile(filePath, content);
+    switch (file?.kind) {
       case 'playbook':
       case 'tasks':
       case 'handlers':
-        return extractPlaysAndTasks(filePath, content, kind);
+        return extractPlaysAndTasks(file);
       case 'vars':
-        return extractVariables(filePath, content);
+        return extractVariables(file);
       case 'meta':
-        return extractRoleMeta(filePath, content);
-      case 'none':
+        return extractRoleMeta(file);
+      default:
         return { nodes: [], references: [] };
     }
   },
