@@ -3,16 +3,17 @@
  * module it runs, and any other key of a play is an error.
  */
 
-/** Keys a play and a task both take. */
+/** Keys a play and a task both take, or took in an older version. */
 const SHARED_KEYWORDS = [
   'any_errors_fatal', 'become', 'become_exe', 'become_flags', 'become_method', 'become_user',
-  'check_mode', 'collections', 'connection', 'debugger', 'diff', 'environment', 'ignore_errors',
+  'become_pass', 'check_mode', 'collections', 'connection', 'debugger', 'diff', 'environment', 'ignore_errors',
   'ignore_unreachable', 'module_defaults', 'name', 'no_log', 'port', 'remote_user', 'run_once',
-  'sudo', 'sudo_user', 'tags', 'throttle', 'timeout', 'vars',
+  'su', 'su_pass', 'su_user', 'sudo', 'sudo_pass', 'sudo_user', 'tags', 'throttle', 'timeout', 'vars',
 ];
 
 const PLAY_KEYWORDS: ReadonlySet<string> = new Set([
   ...SHARED_KEYWORDS,
+  'accelerate', 'accelerate_ipv6', 'accelerate_multi_daemon', 'accelerate_port', 'vault_password',
   'fact_path', 'force_handlers', 'gather_facts', 'gather_subset', 'gather_timeout', 'handlers', 'hosts',
   'max_fail_percentage', 'order', 'post_tasks', 'pre_tasks', 'roles', 'serial', 'strategy', 'tasks',
   'user', 'validate_argspec', 'vars_files', 'vars_prompt',
@@ -20,6 +21,8 @@ const PLAY_KEYWORDS: ReadonlySet<string> = new Set([
 
 const TASK_KEYWORDS: ReadonlySet<string> = new Set([
   ...SHARED_KEYWORDS,
+  'always_run', 'only_if', 'transport', 'when_boolean', 'when_changed', 'when_failed', 'when_float',
+  'when_integer', 'when_set', 'when_string', 'when_unset',
   'action', 'always', 'args', 'async', 'block', 'changed_when', 'delay', 'delegate_facts', 'delegate_to',
   'failed_when', 'first_available_file', 'listen', 'local_action', 'loop', 'loop_control', 'notify', 'poll',
   'register', 'rescue', 'retries', 'static', 'until', 'when',
@@ -31,11 +34,17 @@ const PLAY_ONLY_KEYWORDS: ReadonlySet<string> = new Set([
   'post_tasks', 'pre_tasks', 'roles', 'tasks', 'validate_argspec', 'vars_files', 'vars_prompt',
 ]);
 
+/** Play keywords that say how to reach a host, or when: another tool's list of servers has them too. */
+const SERVER_WORDS: ReadonlySet<string> = new Set([
+  'connection', 'environment', 'order', 'port', 'serial', 'strategy', 'tags', 'throttle', 'timeout', 'user',
+]);
+
 /** Task keywords that lists of other tools are not known to have. */
 const TELLING_TASK_KEYWORDS: ReadonlySet<string> = new Set([
-  'any_errors_fatal', 'become', 'become_method', 'become_user', 'changed_when', 'check_mode', 'delegate_facts',
+  'always_run', 'any_errors_fatal', 'become', 'become_method', 'become_user', 'changed_when', 'check_mode', 'delegate_facts',
   'delegate_to', 'failed_when', 'ignore_errors', 'ignore_unreachable', 'local_action', 'loop', 'loop_control',
-  'module_defaults', 'no_log', 'notify', 'register', 'run_once', 'until',
+  'module_defaults', 'no_log', 'notify', 'register', 'run_once', 'su_user', 'sudo', 'sudo_user',
+  'until',
 ]);
 
 /** Those a list needs no `tasks/` folder to be known by. */
@@ -46,19 +55,19 @@ const CERTAIN_TASK_KEYWORDS: ReadonlySet<string> = new Set([
 
 /** The same for modules: names that are no common word and no other tool's key. */
 const CERTAIN_MODULES: ReadonlySet<string> = new Set([
-  'add_host', 'apt', 'apt_key', 'apt_repository', 'blockinfile', 'debconf', 'dnf', 'get_url', 'group_by',
-  'import_role', 'import_tasks', 'include_role', 'include_tasks', 'include_vars', 'lineinfile', 'package_facts',
-  'service_facts', 'set_fact', 'set_stats', 'wait_for', 'wait_for_connection', 'yum', 'yum_repository',
+  'add_host', 'apt', 'apt_key', 'apt_repository', 'blockinfile', 'debconf', 'dnf', 'get_url', 'import_role', 'import_tasks', 'include_role', 'include_tasks', 'include_vars', 'lineinfile', 'package_facts',
+  'service_facts', 'set_fact', 'set_stats', 'wait_for_connection', 'yum', 'yum_repository',
 ]);
 
 /** Modules commonly written by their short name: Ansible's own, then those of well-known collections. */
 const KNOWN_MODULES: ReadonlySet<string> = new Set([
   ...CERTAIN_MODULES,
   'assemble', 'assert', 'async_status', 'command', 'copy', 'cron', 'deb822_repository', 'debug', 'dnf5',
-  'dpkg_selections', 'expect', 'fail', 'fetch', 'file', 'find', 'gather_facts', 'getent', 'git', 'group',
+  'dpkg_selections', 'expect', 'fail', 'fetch', 'file', 'find', 'gather_facts', 'getent', 'git', 'group', 'group_by',
   'hostname', 'include', 'iptables', 'known_hosts', 'meta', 'mount_facts', 'package', 'pause', 'ping', 'pip', 'raw',
   'reboot', 'replace', 'rpm_key', 'script', 'service', 'setup', 'shell', 'slurp', 'stat', 'subversion', 'systemd',
   'systemd_service', 'sysvinit', 'tempfile', 'template', 'unarchive', 'uri', 'user', 'validate_argument_spec',
+  'wait_for',
 
   'authorized_key', 'firewalld', 'firewalld_info', 'mount', 'seboolean', 'selinux',
   'synchronize', 'sysctl',
@@ -111,6 +120,15 @@ export function isPlayOnlyKeyword(key: string): boolean {
   return PLAY_ONLY_KEYWORDS.has(key);
 }
 
+/** Whether a list of servers that is no play can have this key beside `hosts`. */
+export function isServerWord(key: string): boolean {
+  return SERVER_WORDS.has(key);
+}
+
+export function isMergeKey(key: string): boolean {
+  return key === MERGE_KEY;
+}
+
 export function isTaskKeyword(key: string): boolean {
   return TASK_KEYWORDS.has(key) || key.startsWith('with_') || key === MERGE_KEY;
 }
@@ -140,7 +158,7 @@ export function evidenceOf(keys: readonly string[]): Evidence {
     if (module !== key || CERTAIN_MODULES.has(key)) return 'certain';
     if (key.includes('.')) {
       // Another tool's property can be dotted alike; beside a task keyword it is a module.
-      if (keys.some(isTaskKeyword)) return 'certain';
+      if (keys.some((other) => isTaskKeyword(other) && !isMergeKey(other))) return 'certain';
       evidence = 'likely';
     } else if (KNOWN_MODULES.has(key) || TELLING_TASK_KEYWORDS.has(key) || key === 'block' || key === 'action') {
       evidence = 'likely';

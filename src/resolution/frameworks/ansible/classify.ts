@@ -4,9 +4,11 @@
 
 import {
   evidenceOf,
+  isMergeKey,
   isModuleName,
   isPlayKeyword,
   isPlayOnlyKeyword,
+  isServerWord,
   isTaskKeyword,
   withoutBuiltinPrefix,
   type Evidence,
@@ -35,13 +37,22 @@ export function classify(filePath: string, content: string): AnsibleFileKind {
 }
 
 /**
- * Whether the file alone shows its project to be Ansible's: a play, or with
- * `isRole` a role's tasks, handlers or meta. A list of `include`s does not, as
- * other tools write one too. With `cut`, `content` is only the file's start.
+ * Whether the file alone shows its project to be Ansible's: a play, or what a
+ * role's `tasks/main`, `handlers/main` or `meta/main` says when no other tool
+ * would. At the project's root, tasks that only look like Ansible's are enough.
+ * A list of `include`s is not, as other tools write one too. With `cut`,
+ * `content` is only the file's start.
  */
-export function provesAnsible(filePath: string, content: string, cut: boolean, isRole: boolean): boolean {
-  const { kind, hasPlay } = read(filePath, content, cut);
-  return hasPlay || (isRole && (kind === 'tasks' || kind === 'handlers' || kind === 'meta'));
+export function provesAnsible(
+  filePath: string,
+  content: string,
+  cut: boolean,
+  isRole: 'root' | 'nested' | null,
+): boolean {
+  const { kind, certain } = read(filePath, content, cut);
+  if (kind === 'playbook') return certain;
+  if (isRole === null || kind === 'none' || kind === 'vars') return false;
+  return certain || (isRole === 'root' && kind !== 'meta');
 }
 
 /**
@@ -56,8 +67,8 @@ export function provesAnsible(filePath: string, content: string, cut: boolean, i
  *    task is enough; elsewhere one must also look like Ansible's, and more so
  *    where no folder says anything.
  */
-function read(filePath: string, content: string, cut: boolean): { kind: AnsibleFileKind; hasPlay: boolean } {
-  const as = (kind: AnsibleFileKind, hasPlay = false) => ({ kind, hasPlay });
+function read(filePath: string, content: string, cut: boolean): { kind: AnsibleFileKind; certain: boolean } {
+  const as = (kind: AnsibleFileKind, certain = false) => ({ kind, certain });
   const { folder, inRole } = placeOf(filePath);
   if (!isYamlPath(filePath) || folder === 'copied') return as('none');
 
@@ -66,7 +77,7 @@ function read(filePath: string, content: string, cut: boolean): { kind: AnsibleF
   if (top.shape === 'mapping') {
     if (folder === 'vars' && !isKubernetesManifest(top.keys)) return as('vars');
     const isMeta = folder === 'meta' && isMainFile(filePath) && top.keys.some((key) => ROLE_META_KEYS.has(key));
-    return as(isMeta ? 'meta' : 'none');
+    return as(isMeta ? 'meta' : 'none', top.keys.includes('galaxy_info'));
   }
 
   if (items.hasPlay) return as('playbook', true);
@@ -74,7 +85,7 @@ function read(filePath: string, content: string, cut: boolean): { kind: AnsibleF
   if (folder === null && items.includes > 0 && items.includes === items.total) return as('playbook');
   if (items.tasks <= items.others) return as('none');
   const enough = folder === null ? items.evidence === 'certain' : inRole || items.evidence !== 'none';
-  return as(enough ? folder ?? 'tasks' : 'none');
+  return as(enough ? folder ?? 'tasks' : 'none', items.evidence === 'certain');
 }
 
 /** Counts a list's items by what they are, up to the first play. */
@@ -94,8 +105,10 @@ class ItemCount {
     if (!finished) return false;
     this.total++;
     if (!entries) return false;
-    if (!isTask(entries)) {
-      this.others++;
+    const actions = actionsOf(entries);
+    if (actions !== 1) {
+      // What it merges may hold its module.
+      if (actions !== 0 || !entries.some((entry) => isMergeKey(entry.key))) this.others++;
       return false;
     }
     this.tasks++;
@@ -110,34 +123,40 @@ class ItemCount {
 
 /**
  * Ansible refuses a play with a key it does not know; other tools' lists of
- * hosts mostly have one. Those that do not are told apart by their hosts being
- * a list, which a play has too, but then along with tasks, roles or the like.
+ * hosts mostly have one. A key only a play has settles the rest. Without one,
+ * hosts that are a list, or are beside a port, a user or the like, are another
+ * tool's.
  */
 function isPlay(entries: readonly Entry[], finished: boolean): boolean {
   let hosts: Entry | null = null;
   let playOnly = false;
   let known = true;
+  let servers = false;
   for (const entry of entries) {
     if (withoutBuiltinPrefix(entry.key) === 'import_playbook') return entry.value === 'scalar';
     if (entry.key === 'hosts') hosts = entry;
     playOnly ||= isPlayOnlyKeyword(entry.key);
     known &&= isPlayKeyword(entry.key);
+    servers ||= isServerWord(entry.key);
   }
-  return hosts !== null && known && (playOnly || (finished && hosts.value === 'scalar'));
+  return hosts !== null && known && (playOnly || (finished && hosts.value === 'scalar' && !servers));
 }
 
-/** A task does one thing: a module, an `action` or a block. No module takes a list. */
-function isTask(entries: readonly Entry[]): boolean {
+/**
+ * How many things an item does, a task doing one: a module, an `action` or a
+ * block. Null when a key can't be a task's. No module takes a list.
+ */
+function actionsOf(entries: readonly Entry[]): number | null {
   let actions = 0;
   for (const { key, value } of entries) {
     if (!isTaskKeyword(key)) {
-      if (value === 'list' || !isModuleName(key)) return false;
+      if (value === 'list' || !isModuleName(key)) return null;
       actions++;
     } else if (key === 'block' || key === 'action' || key === 'local_action') {
       actions++;
     }
   }
-  return actions === 1;
+  return actions;
 }
 
 const ROLE_META_KEYS: ReadonlySet<string> = new Set(['galaxy_info', 'dependencies', 'allow_duplicates', 'argument_specs']);

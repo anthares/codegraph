@@ -26,7 +26,8 @@ export function isMainFile(filePath: string): boolean {
  * The folders are read from the root, and the first of these decides:
  *
  * 1. `group_vars/`, `host_vars/`: variables.
- * 2. `files/`, `templates/`: copied content, whatever is below.
+ * 2. `files/`, `templates/`: copied content, whatever is below, except below a
+ *    `tasks/` or `handlers/` folder, which then decides.
  * 3. in `roles/<name>/`, the role's first folder; `<name>` itself says nothing.
  *
  * With none of them, it is the first `tasks/`, `handlers/`, ... folder.
@@ -44,6 +45,7 @@ export function placeOf(filePath: string): Place {
       // Not before a folder of variables, which no text can be checked to be.
       const below = i === parts.length - 2 && isMainFile(filePath) ? FOLDERS.get(parts[i + 1]!) : undefined;
       if (inRole && below && below !== 'vars') continue;
+      if (!inRole && (outside === 'tasks' || outside === 'handlers')) return { folder: outside, inRole };
       return { folder: 'copied', inRole };
     }
     if (part === 'roles' && i + 1 < parts.length) {

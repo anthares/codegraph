@@ -21,6 +21,7 @@ export function isAnsibleProject(context: ResolutionContext): boolean {
   const files = new Shortlist(MAX_FILES_READ);
   const folders = new Shortlist(MAX_FOLDERS_PROBED);
   const seenFolders = new Set<string>();
+  let hasYaml = false;
   for (const file of context.getAllFiles()) {
     if (!isYamlPath(file)) continue;
     // A role's own folder and `main`: a path no other tool writes.
@@ -28,23 +29,30 @@ export function isAnsibleProject(context: ResolutionContext): boolean {
       const { folder, inRole } = placeOf(file);
       if (inRole && folder && folder !== 'copied') return true;
     }
-    if (MAY_BE_COPIED.test(file) && placeOf(file).folder === 'copied') continue;
-    files.add(file, rankOf(file));
-    const folder = file.slice(0, file.lastIndexOf('/') + 1);
-    if (!seenFolders.has(folder)) {
+    hasYaml = true;
+    const holds = MAY_PROVE_NOTHING.test(file) ? placeOf(file).folder : null;
+    if (holds === 'copied') continue;
+    if (holds !== 'vars') files.add(file, rankOf(file));
+    // Its folder and those above it, up to one already seen.
+    for (let end = file.lastIndexOf('/'); end > 0; end = file.lastIndexOf('/', end - 1)) {
+      const folder = file.slice(0, end + 1);
+      if (seenFolders.has(folder)) break;
       seenFolders.add(folder);
-      if (folder) folders.add(folder, rankOf(folder));
+      folders.add(folder, rankOf(folder));
     }
   }
-  if (seenFolders.size === 0) return false;
+  if (!hasYaml) return false;
 
   return context.fileExists('ansible.cfg')
     || folders.best().some((folder) => context.fileExists(`${folder}ansible.cfg`))
     || files.best().some((file) => saysAnsible(file, context.readFile(file)));
 }
 
-const MAY_BE_COPIED = /(?:^|\/)(?:files|templates)\//;
+/** Copied content is not the project's, and a mapping of variables could be anyone's. */
+const MAY_PROVE_NOTHING = /(?:^|\/)(?:files|templates|defaults|(?:group_|host_)?vars)\//;
 const ROOT_ROLE_FILE = /^(?:tasks|handlers|meta)\/main\.ya?ml$/;
+/** The same in a role kept in a folder of any name. */
+const NESTED_ROLE_FILE = /\/(?:tasks|handlers|meta)\/main\.ya?ml$/;
 const COLLECTION_FILE = /(?:^|\/)galaxy\.ya?ml$/;
 
 /** What a file's text says, where its path alone could be another tool's. */
@@ -55,7 +63,8 @@ function saysAnsible(file: string, content: string | null): boolean {
   const text = cut ? content.slice(0, content.lastIndexOf('\n', MAX_TEXT_READ - 1) + 1) : content;
   // The Galaxy workflow server also has a `galaxy.yml`, without these.
   if (COLLECTION_FILE.test(file)) return /^namespace[ \t]*:/m.test(text) && /^name[ \t]*:/m.test(text);
-  return provesAnsible(file, text, cut, ROOT_ROLE_FILE.test(file));
+  const isRole = ROOT_ROLE_FILE.test(file) ? 'root' : NESTED_ROLE_FILE.test(file) ? 'nested' : null;
+  return provesAnsible(file, text, cut, isRole);
 }
 
 const TELLING_PATH = /ansible|playbook|^site\.ya?ml$/i;
@@ -65,17 +74,18 @@ const DEPTHS = 12;
 
 /**
  * Lower is looked at first: files with a name of Ansible's own, then telling
- * paths, likely ones, the rest, and dot folders; in each, shallow before deep.
+ * paths, roles' files, likely names, the rest, and dot folders; in each, shallow before deep.
  * `path` is a file, or a folder with its last `/`.
  */
 function rankOf(path: string): number {
   if (COLLECTION_FILE.test(path) || ROOT_ROLE_FILE.test(path)) return 0;
   let depth = 0;
   for (let at = path.indexOf('/'); at >= 0; at = path.indexOf('/', at + 1)) depth++;
-  let group = 2;
+  let group = 3;
   if (TELLING_PATH.test(path)) group = 0;
-  else if (LIKELY_PATH.test(path)) group = 1;
-  else if (path.startsWith('.') || path.includes('/.')) group = 3;
+  else if (NESTED_ROLE_FILE.test(path)) group = 1;
+  else if (LIKELY_PATH.test(path)) group = 2;
+  else if (path.startsWith('.') || path.includes('/.')) group = 4;
   return 1 + group * DEPTHS + Math.min(depth, DEPTHS - 1);
 }
 
